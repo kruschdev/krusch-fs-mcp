@@ -543,6 +543,29 @@ def migrate_sqlite_schema_and_fts5(engine) -> bool:
     return _migrate_sqlite_schema_and_fts5(engine)
 
 
+def _migrate_postgres_bigint_columns(engine) -> bool:
+    """Idempotently widen legacy PostgreSQL INTEGER fs_files.inode and size_bytes columns to BIGINT."""
+    if getattr(engine.dialect, "name", "") != "postgresql":
+        return False
+    with engine.begin() as conn:
+        rows = conn.execute(
+            text(
+                """
+                SELECT a.attname AS column_name,
+                       pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type
+                FROM pg_catalog.pg_attribute a
+                WHERE a.attrelid = to_regclass('fs_files')
+                  AND a.attname IN ('inode', 'size_bytes')
+                  AND NOT a.attisdropped
+                """
+            )
+        ).fetchall()
+        for col_name, data_type in rows:
+            if col_name in ("inode", "size_bytes") and str(data_type).lower() in ("integer", "int4", "smallint", "int2"):
+                conn.execute(text(f"ALTER TABLE fs_files ALTER COLUMN {col_name} TYPE BIGINT"))
+    return True
+
+
 def create_db_session_factory(db_url: str):
     """Initialize SQLite WAL or PostgreSQL engine, create tables, and migrate SQLite FTS5/BLOB columns."""
     if db_url.startswith("sqlite"):
@@ -569,4 +592,6 @@ def create_db_session_factory(db_url: str):
     Base.metadata.create_all(bind=engine)
     if db_url.startswith("sqlite"):
         _migrate_sqlite_schema_and_fts5(engine)
+    elif getattr(engine.dialect, "name", "") == "postgresql":
+        _migrate_postgres_bigint_columns(engine)
     return engine, sessionmaker(autocommit=False, autoflush=False, bind=engine)

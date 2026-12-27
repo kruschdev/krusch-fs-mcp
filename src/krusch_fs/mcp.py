@@ -13,7 +13,7 @@ import logging
 import re
 import sys
 import threading
-from typing import Optional, List
+from typing import Optional, List, Union
 
 logger = logging.getLogger(__name__)
 
@@ -109,9 +109,13 @@ WRITE_IDEMPOTENT_ANNOTATIONS = ToolAnnotations(
 )
 
 
-def _sanitize_mcp_error_message(err: Exception) -> str:
-    raw = str(err).strip() or err.__class__.__name__
-    sanitized = re.sub(r"/(?:home|mnt|var|tmp|etc)/[^\s'\"):]+", "<redacted-path>", raw)
+def _sanitize_mcp_error_message(err: Union[Exception, str]) -> str:
+    raw = (err if isinstance(err, str) else str(err)).strip() or err.__class__.__name__
+    sanitized = re.sub(
+        r"/(?:home|mnt|var|tmp|etc|root|opt|srv|usr|run|Users)/[^\s'\"):]+",
+        "<redacted-path>",
+        raw,
+    )
     return sanitized[:240]
 
 
@@ -383,11 +387,15 @@ def krusch_fs_sync(
             if target_node:
                 nodes_list = [n.strip() for n in target_node.split(",") if n.strip() and n.strip().lower() != "all"]
             rep = get_client().sync_fleet(nodes=nodes_list, force=force)
+            rep_dict = rep.model_dump()
+            for node_entry in rep_dict.get("nodes", []):
+                if isinstance(node_entry, dict) and node_entry.get("error"):
+                    node_entry["error"] = _sanitize_mcp_error_message(str(node_entry["error"]))
             has_errors = any(n.status == "error" for n in rep.nodes)
             return json.dumps(
                 {
                     "status": "partial_error" if has_errors else "success",
-                    "fleet_sync_report": rep.model_dump(),
+                    "fleet_sync_report": rep_dict,
                 },
                 indent=2,
             )

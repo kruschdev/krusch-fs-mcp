@@ -1643,6 +1643,10 @@ class KruschFSClient:
 
             validated_start = _validate_page_number(page_number)
             target_end = _validate_page_number(end_page) if end_page is not None else validated_start
+            if end_page is not None and target_end < validated_start:
+                raise InvalidPageNumberError(
+                    f"end_page ({target_end}) must be >= page_number ({validated_start})."
+                )
             pages = (
                 db.query(FSPage)
                 .filter(
@@ -2237,7 +2241,9 @@ class KruschFSClient:
                 cutoff = time.time() - (float(modified_within_hours) * 3600.0)
                 q = q.filter(FSFile.mtime >= cutoff)
 
-            effective_limit = max(1, int(limit))
+            if isinstance(limit, bool):
+                raise ValueError("limit must be an integer, not bool")
+            effective_limit = min(max(1, int(limit)), 9_223_372_036_854_775_807)
             if find_duplicates:
                 rows = q.order_by(FSFile.mtime.desc()).all()
                 hash_counts: Dict[str, int] = {}

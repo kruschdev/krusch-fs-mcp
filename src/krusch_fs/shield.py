@@ -10,6 +10,7 @@ Enforces:
 """
 
 import os
+import posixpath
 import re
 import hashlib
 from pathlib import Path
@@ -361,15 +362,17 @@ def classify_workspace_zone(file_path: str, explicit_workspace: Optional[str] = 
 
 def classify_privacy_level(file_path: str, size_bytes: int, max_parse_bytes: int = 50 * 1024 * 1024) -> PrivacyLevel:
     """Determine Zero-Trust privacy handling level for a file on the OS."""
-    name = os.path.basename(file_path)
+    norm = file_path.replace("\\", "/").strip()
+    name = posixpath.basename(norm)
     lower_name = name.lower()
-    ext = os.path.splitext(lower_name)[1]
+    ext = posixpath.splitext(lower_name)[1]
 
     if name in VAULT_LOCKED_FILENAMES or ext in VAULT_LOCKED_EXTENSIONS:
         return PrivacyLevel.VAULT_LOCKED
-    if "/.ssh/" in file_path and not lower_name.endswith(("config", ".pub", "known_hosts")):
+    parts = [p.lower() for p in norm.split("/") if p]
+    if ".ssh" in parts and not (lower_name in ("config", "known_hosts") or lower_name.endswith(".pub")):
         return PrivacyLevel.VAULT_LOCKED
-    if "/.gnupg/" in file_path:
+    if ".gnupg" in parts:
         return PrivacyLevel.VAULT_LOCKED
 
     if (

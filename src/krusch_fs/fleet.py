@@ -24,6 +24,7 @@ import inspect
 import os
 import json
 import logging
+import posixpath
 import socket
 import subprocess
 from pathlib import Path
@@ -112,7 +113,7 @@ FLEET_NODES: Dict[str, Dict[str, Any]] = load_fleet_nodes()
 
 # Self-contained Python 3 stdlib agent executed over SSH stdin (`python3 -`) on remote fleet nodes.
 _REMOTE_SCANNER_SCRIPT_BODY = r'''
-import os, sys, json, hashlib, re, logging
+import os, sys, json, hashlib, re, logging, posixpath
 from pathlib import Path
 
 _probe_log = logging.getLogger("krusch_fs.remote_scanner")
@@ -468,15 +469,16 @@ def classify_privacy(fpath: str, size_b: int) -> str:
     if isinstance(size_b, bool) or not isinstance(size_b, (int, float)) or size_b < 0:
         raise ValueError("size_b must be numeric")
     size_b = int(size_b)
-    name = os.path.basename(fpath)
+    norm = fpath.replace("\\", "/").strip()
+    name = posixpath.basename(norm)
     low = name.lower()
-    ext = os.path.splitext(low)[1]
+    ext = posixpath.splitext(low)[1]
     if name in VAULT_NAMES or ext in VAULT_EXTS:
         return "vault_locked"
-    norm = fpath.replace("\\", "/")
-    if ("/.ssh/" in norm or norm.startswith((".ssh/", "~/.ssh/"))) and not low.endswith(("config", ".pub", "known_hosts")):
+    parts = [p.lower() for p in norm.split("/") if p]
+    if ".ssh" in parts and not (low in ("config", "known_hosts") or low.endswith(".pub")):
         return "vault_locked"
-    if "/.gnupg/" in norm or norm.startswith((".gnupg/", "~/.gnupg/")):
+    if ".gnupg" in parts:
         return "vault_locked"
     if low == ".env" or low.startswith(".env.") or low.endswith(".env") or "credentials" in low or "secret" in low:
         return "keys_only"
