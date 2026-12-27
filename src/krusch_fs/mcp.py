@@ -10,6 +10,7 @@ on every registered tool.
 
 import json
 import logging
+import re
 import sys
 import threading
 from typing import Optional, List
@@ -108,6 +109,12 @@ WRITE_IDEMPOTENT_ANNOTATIONS = ToolAnnotations(
 )
 
 
+def _sanitize_mcp_error_message(err: Exception) -> str:
+    raw = str(err).strip() or err.__class__.__name__
+    sanitized = re.sub(r"/(?:home|mnt|var|tmp|etc)/[^\s'\"):]+", "<redacted-path>", raw)
+    return sanitized[:240]
+
+
 @mcp.tool(
     name="krusch_fs_search",
     description=(
@@ -150,9 +157,12 @@ def krusch_fs_search(
             },
             indent=2,
         )
+    except (ValueError, KeyError) as e:
+        logger.warning("krusch_fs_search validation error: %s", e)
+        return json.dumps({"status": "error", "error_type": "validation_error", "error": _sanitize_mcp_error_message(e)})
     except Exception as e:
-        logger.debug("krusch_fs_search failed: %s", e, exc_info=True)
-        return json.dumps({"status": "error", "error": str(e)})
+        logger.warning("krusch_fs_search failed: %s", e, exc_info=True)
+        return json.dumps({"status": "error", "error_type": "search_failed", "error": _sanitize_mcp_error_message(e)})
 
 
 @mcp.tool(
@@ -184,7 +194,7 @@ def krusch_fs_page_tree(
         )
     except Exception as e:
         logger.debug("krusch_fs_page_tree failed for %r: %s", file_path or path, e, exc_info=True)
-        return json.dumps({"status": "error", "error": str(e)})
+        return json.dumps({"status": "error", "error": _sanitize_mcp_error_message(e)})
 
 
 @mcp.tool(
@@ -222,7 +232,7 @@ def krusch_fs_read_page(
         return json.dumps(payload, indent=2)
     except Exception as e:
         logger.debug("krusch_fs_read_page failed for %r: %s", file_path or path, e, exc_info=True)
-        return json.dumps({"status": "error", "error": str(e)})
+        return json.dumps({"status": "error", "error": _sanitize_mcp_error_message(e)})
 
 
 @mcp.tool(
@@ -281,7 +291,7 @@ def krusch_fs_remember_on_page(
         )
     except Exception as e:
         logger.debug("krusch_fs_remember_on_page failed for %r: %s", file_path or path, e, exc_info=True)
-        return json.dumps({"status": "error", "error": str(e)})
+        return json.dumps({"status": "error", "error": _sanitize_mcp_error_message(e)})
 
 
 @mcp.tool(
@@ -329,7 +339,7 @@ def krusch_fs_locate(
         )
     except Exception as e:
         logger.debug("krusch_fs_locate failed: %s", e, exc_info=True)
-        return json.dumps({"status": "error", "error": str(e)})
+        return json.dumps({"status": "error", "error": _sanitize_mcp_error_message(e)})
 
 
 @mcp.tool(
@@ -399,7 +409,7 @@ def krusch_fs_sync(
         )
     except Exception as e:
         logger.debug("krusch_fs_sync failed for action=%r: %s", action, e, exc_info=True)
-        return json.dumps({"status": "error", "error": str(e)})
+        return json.dumps({"status": "error", "error": _sanitize_mcp_error_message(e)})
 
 
 def main(argv: Optional[List[str]] = None) -> int:

@@ -471,9 +471,10 @@ def classify_privacy(fpath: str, size_b: int) -> str:
     ext = os.path.splitext(low)[1]
     if name in VAULT_NAMES or ext in VAULT_EXTS:
         return "vault_locked"
-    if "/.ssh/" in fpath and not low.endswith(("config", ".pub", "known_hosts")):
+    norm = fpath.replace("\\", "/")
+    if ("/.ssh/" in norm or norm.startswith((".ssh/", "~/.ssh/"))) and not low.endswith(("config", ".pub", "known_hosts")):
         return "vault_locked"
-    if "/.gnupg/" in fpath:
+    if "/.gnupg/" in norm or norm.startswith((".gnupg/", "~/.gnupg/")):
         return "vault_locked"
     if low == ".env" or low.startswith(".env.") or low.endswith(".env") or "credentials" in low or "secret" in low:
         return "keys_only"

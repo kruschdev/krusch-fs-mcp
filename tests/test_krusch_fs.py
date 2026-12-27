@@ -1032,4 +1032,32 @@ def test_mcp_page_tree_error_returns_structured_json_and_logs_debug(fs_env, monk
     assert any("krusch_fs_page_tree failed" in rec.message for rec in caplog.records)
 
 
+def test_mcp_search_error_classifies_validation_and_redacts_internal_paths(fs_env, monkeypatch, caplog):
+    import logging
+    from krusch_fs.mcp import krusch_fs_search
+
+    client, _ = fs_env
+
+    def _raise_val_err(*args, **kwargs):
+        raise ValueError("limit must be positive")
+
+    monkeypatch.setattr(client, "search", _raise_val_err)
+    val_out = json.loads(krusch_fs_search(query="test"))
+    assert val_out["status"] == "error"
+    assert val_out["error_type"] == "validation_error"
+    assert "limit must be positive" in val_out["error"]
+
+    def _raise_db_err(*args, **kwargs):
+        raise RuntimeError("sqlite3 open failed at /home/agent/secret_store/fs_memory.db: disk full")
+
+    monkeypatch.setattr(client, "search", _raise_db_err)
+    with caplog.at_level(logging.WARNING, logger="krusch_fs.mcp"):
+        db_out = json.loads(krusch_fs_search(query="test"))
+    assert db_out["status"] == "error"
+    assert db_out["error_type"] == "search_failed"
+    assert "/home/agent/secret_store" not in db_out["error"]
+    assert "<redacted-path>" in db_out["error"]
+    assert any("krusch_fs_search failed" in rec.message for rec in caplog.records)
+
+
 
