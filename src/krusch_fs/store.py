@@ -26,6 +26,7 @@ from sqlalchemy import (
     create_engine,
     Column,
     Integer,
+    BigInteger,
     Float,
     String,
     Boolean,
@@ -251,13 +252,13 @@ class FSFile(Base):
     host_node = Column(String(64), nullable=False, default="local", index=True)
     workspace = Column(String(64), nullable=False, default="user_docs", index=True)
     device_id = Column(String(64), nullable=False, default="0")
-    inode = Column(Integer, nullable=False, default=0, index=True)
+    inode = Column(BigInteger, nullable=False, default=0, index=True)
     file_path = Column(String(1024), nullable=False, index=True)
     parent_path = Column(String(1024), nullable=False, index=True)
     file_name = Column(String(512), nullable=False, index=True)
     extension = Column(String(32), nullable=False, default="", index=True)
     mime_type = Column(String(128), nullable=False, default="text/plain")
-    size_bytes = Column(Integer, nullable=False, default=0)
+    size_bytes = Column(BigInteger, nullable=False, default=0)
     mtime = Column(Float, nullable=False, default=0.0, index=True)
     atime = Column(Float, nullable=False, default=0.0)
     file_hash = Column(String(64), nullable=False, index=True)

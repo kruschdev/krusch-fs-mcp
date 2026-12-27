@@ -552,10 +552,11 @@ def _segment_unpaged_text_into_pages(
     pages: List[PageData] = []
     auto_slots: List[Dict[str, Any]] = []
 
-    for page_idx, (sec_header, sec_lines) in enumerate(sections, start=1):
+    for sec_header, sec_lines in sections:
         page_text = "\n".join(ln for _, ln in sec_lines).strip()
         if not page_text:
             continue
+        page_idx = len(pages) + 1
         first_line = sec_lines[0][0]
         last_line = sec_lines[-1][0]
         printed_label = f"lines {first_line}-{last_line}"

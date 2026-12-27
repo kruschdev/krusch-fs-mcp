@@ -383,7 +383,14 @@ def krusch_fs_sync(
             if target_node:
                 nodes_list = [n.strip() for n in target_node.split(",") if n.strip() and n.strip().lower() != "all"]
             rep = get_client().sync_fleet(nodes=nodes_list, force=force)
-            return json.dumps({"status": "success", "fleet_sync_report": rep.model_dump()}, indent=2)
+            has_errors = any(n.status == "error" for n in rep.nodes)
+            return json.dumps(
+                {
+                    "status": "partial_error" if has_errors else "success",
+                    "fleet_sync_report": rep.model_dump(),
+                },
+                indent=2,
+            )
         if act in ("scan", "add_root"):
             if not scan_targets:
                 return json.dumps({"status": "error", "error": "path (or paths) is required when action='scan' or 'add_root'."})

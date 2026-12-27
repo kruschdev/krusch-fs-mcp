@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any, Union, Tuple
 
 import sys
-from sqlalchemy import text, tuple_
+from sqlalchemy import func, text, tuple_
 from . import config as fs_config
 
 logger = logging.getLogger("krusch_fs.client")
@@ -160,12 +160,28 @@ def _validate_page_number(page_number: object) -> int:
     """Validate that page_number is a numeric integer >= 1 (1-based page index)."""
     if isinstance(page_number, bool):
         raise InvalidPageNumberError(f"Invalid page_number '{page_number}': must be a numeric integer.")
-    try:
-        parsed = int(page_number)  # type: ignore[arg-type]
-    except (TypeError, ValueError) as exc:
-        raise InvalidPageNumberError(f"Invalid page_number '{page_number}': must be a numeric integer.") from exc
+    if isinstance(page_number, int):
+        parsed = page_number
+    elif isinstance(page_number, float):
+        if not math.isfinite(page_number) or not page_number.is_integer():
+            raise InvalidPageNumberError(f"Invalid page_number '{page_number}': must be an exact integer.")
+        parsed = int(page_number)
+    elif isinstance(page_number, str):
+        raw = page_number.strip()
+        if not raw or not re.fullmatch(r"[+-]?\d+", raw):
+            raise InvalidPageNumberError(f"Invalid page_number '{page_number}': must be a numeric integer.")
+        try:
+            parsed = int(raw)
+        except ValueError as exc:
+            raise InvalidPageNumberError(f"Invalid page_number '{page_number}': must be a numeric integer.") from exc
+    else:
+        raise InvalidPageNumberError(f"Invalid page_number '{page_number}': must be a numeric integer.")
     if parsed < 1:
         raise PageNumberOutOfRangeError(f"page_number must be >= 1 (1-based page index), got {parsed}.")
+    if parsed > 9_223_372_036_854_775_807:
+        raise PageNumberOutOfRangeError(
+            f"page_number must be <= 9223372036854775807 (signed 64-bit integer max), got {parsed}."
+        )
     return parsed
 
 
@@ -484,7 +500,7 @@ class KruschFSClient:
                             c_start = page_full_text.find(nc_text)
                             c_end = c_start + len(nc_text)
                         else:
-                            norm_pat = re.sub(r"\s+", r"\\s+", re.escape(nc_text.strip()))
+                            norm_pat = r"\s+".join(map(re.escape, nc_text.strip().split()))
                             m_slice = re.search(norm_pat, page_full_text)
                             if m_slice:
                                 c_start = m_slice.start()
@@ -753,6 +769,7 @@ class KruschFSClient:
                 and existing_by_path
                 and existing_by_path.file_hash == file_hash
                 and not existing_by_path.is_deleted
+                and existing_by_path.workspace == target_ws
             ):
                 existing_by_path.atime = atime
                 if handoff_repo and not existing_by_path.handoff_repo:
@@ -883,8 +900,10 @@ class KruschFSClient:
         device_id = str(entry.get("device_id", "0"))
         inode = int(entry.get("inode", 0))
         size_bytes = int(entry.get("size_bytes", 0))
-        mtime = float(entry.get("mtime", 0.0))
-        atime = float(entry.get("atime", mtime))
+        raw_mtime = entry.get("mtime")
+        mtime = float(raw_mtime) if raw_mtime is not None else 0.0
+        raw_atime = entry.get("atime")
+        atime = float(raw_atime) if raw_atime is not None else mtime
         file_hash = str(entry["file_hash"])
         handoff_repo = entry.get("handoff_repo")
         priv_str = entry.get("privacy_level", "standard")
@@ -907,6 +926,7 @@ class KruschFSClient:
                 and (entry.get("unchanged") or (existing_by_path and existing_by_path.file_hash == file_hash))
                 and existing_by_path
                 and not existing_by_path.is_deleted
+                and existing_by_path.workspace == target_ws
             ):
                 existing_by_path.atime = atime
                 db.commit()
@@ -1287,6 +1307,7 @@ class KruschFSClient:
                         combined.pages_indexed += sub.pages_indexed
                         combined.pages_unchanged_skipped += sub.pages_unchanged_skipped
                         combined.memories_auto_extracted += sub.memories_auto_extracted
+                        combined.memories_relocated += sub.memories_relocated
                         combined.memories_flagged_drifted += sub.memories_flagged_drifted
                         combined.repo_boundaries_handed_off += sub.repo_boundaries_handed_off
                         combined.vault_locked_skipped += sub.vault_locked_skipped
@@ -1305,13 +1326,14 @@ class KruschFSClient:
                     )
                 )
             else:
+                node_role = str(cfg.get("role", "Remote Node"))
                 ssh_target = probe_node_ssh(node_name, fleet_map=fleet_map)
                 if not ssh_target:
                     offline_cnt += 1
                     node_results.append(
                         FleetNodeSyncResult(
                             host_node=node_name,
-                            role=cfg["role"],
+                            role=node_role,
                             status="offline_skipped",
                             ssh_target=None,
                         )
@@ -1326,7 +1348,7 @@ class KruschFSClient:
                     node_results.append(
                         FleetNodeSyncResult(
                             host_node=node_name,
-                            role=cfg["role"],
+                            role=node_role,
                             status="indexed",
                             ssh_target=ssh_target,
                             report=rep,
@@ -1336,7 +1358,7 @@ class KruschFSClient:
                     node_results.append(
                         FleetNodeSyncResult(
                             host_node=node_name,
-                            role=cfg["role"],
+                            role=node_role,
                             status="error",
                             ssh_target=ssh_target,
                             error=str(e),
@@ -1418,7 +1440,7 @@ class KruschFSClient:
             page_text = fs_page.page_text or ""
             pos = page_text.find(clean_quote)
             if pos < 0:
-                norm_pattern = re.sub(r"\s+", r"\\s+", re.escape(clean_quote))
+                norm_pattern = r"\s+".join(map(re.escape, clean_quote.split()))
                 m = re.search(norm_pattern, page_text, flags=re.IGNORECASE)
                 if not m:
                     raise ValueError(
@@ -1619,12 +1641,13 @@ class KruschFSClient:
             if not fs_file:
                 raise FileNotFoundError(f"File not found in KruschFS index for node '{node_name}': {abs_path}")
 
-            target_end = int(end_page) if end_page is not None else int(page_number)
+            validated_start = _validate_page_number(page_number)
+            target_end = _validate_page_number(end_page) if end_page is not None else validated_start
             pages = (
                 db.query(FSPage)
                 .filter(
                     FSPage.file_id == fs_file.id,
-                    FSPage.page_number >= int(page_number),
+                    FSPage.page_number >= validated_start,
                     FSPage.page_number <= target_end,
                 )
                 .order_by(FSPage.page_number.asc())
@@ -1632,17 +1655,26 @@ class KruschFSClient:
             )
             if not pages:
                 raise ValueError(
-                    f"Requested page {page_number} out of range for {fs_file.file_name} (1..{fs_file.total_pages})."
+                    f"Requested page {validated_start} out of range for {fs_file.file_name} (1..{fs_file.total_pages})."
                 )
+
+            all_range_mems = (
+                db.query(PageMemory)
+                .filter(
+                    PageMemory.file_id == fs_file.id,
+                    PageMemory.page_number >= validated_start,
+                    PageMemory.page_number <= target_end,
+                )
+                .order_by(PageMemory.id.asc())
+                .all()
+            )
+            mems_by_page: Dict[int, List[PageMemory]] = {}
+            for rm in all_range_mems:
+                mems_by_page.setdefault(rm.page_number, []).append(rm)
 
             views: List[PageView] = []
             for p in pages:
-                mems = (
-                    db.query(PageMemory)
-                    .filter(PageMemory.file_id == fs_file.id, PageMemory.page_number == p.page_number)
-                    .order_by(PageMemory.id.asc())
-                    .all()
-                )
+                mems = mems_by_page.get(p.page_number, [])
                 blocks_list = []
                 if p.blocks_json:
                     try:
@@ -1807,15 +1839,17 @@ class KruschFSClient:
                     if fid in files_map:
                         fallback_page_texts[(fid, pnum)] = ptxt or ""
 
-            mem_q = db.query(PageMemory)
-            if use_sql_in:
-                mem_q = mem_q.filter(PageMemory.file_id.in_(valid_file_ids))
-            all_mems = [
-                m for m in mem_q.order_by(PageMemory.id.asc()).all() if m.file_id in files_map
-            ]
+            all_mems: List[PageMemory] = []
             mems_by_file_page: Dict[Tuple[int, int], List[PageMemory]] = {}
-            for m in all_mems:
-                mems_by_file_page.setdefault((m.file_id, m.page_number), []).append(m)
+            if include_memories:
+                mem_q = db.query(PageMemory)
+                if use_sql_in:
+                    mem_q = mem_q.filter(PageMemory.file_id.in_(valid_file_ids))
+                all_mems = [
+                    m for m in mem_q.order_by(PageMemory.id.asc()).all() if m.file_id in files_map
+                ]
+                for m in all_mems:
+                    mems_by_file_page.setdefault((m.file_id, m.page_number), []).append(m)
 
             candidates: Dict[Tuple[int, int], Dict[str, Any]] = {}
 
@@ -1914,7 +1948,7 @@ class KruschFSClient:
                                 bbox_val = None
                         candidates[key] = {
                             "raw_score": raw_score,
-                            "match_source": "page_memory" if entry is None else "hybrid_page_and_memory",
+                            "match_source": "page_memory",
                             "match_reasons": reasons,
                             "snippet": f"[Memory: {m.memory_content}] (Quote: \"{m.quoted_sentence}\")",
                             "needs_page_slice": False,
@@ -2017,11 +2051,18 @@ class KruschFSClient:
                     else:
                         is_memory_upgrade = existing["match_source"] == "page_memory"
                         if raw_score > existing["raw_score"] and not is_memory_upgrade:
+                            bbox_val = None
+                            if c_bbox:
+                                try:
+                                    bbox_val = json.loads(c_bbox)
+                                except Exception:
+                                    bbox_val = None
                             existing["snippet"] = inline_text[:300].strip()
                             existing["needs_page_slice"] = not bool(inline_text)
                             existing["header"] = c_header
                             existing["locator"] = c_locator
                             existing["citation"] = c_citation
+                            existing["bbox"] = bbox_val
                             existing["char_start"] = c_char_start
                             existing["char_end"] = c_char_end
                         existing["raw_score"] = max(existing["raw_score"], raw_score) + (
@@ -2039,8 +2080,10 @@ class KruschFSClient:
             scored_keys: List[Tuple[float, Tuple[int, int], Dict[str, Any]]] = []
             for (file_id, page_num), cand in candidates.items():
                 f_obj = files_map[file_id]
-                age_mod_days = max(0.0, (now_ts - (f_obj.mtime or now_ts)) / 86400.0)
-                age_acc_days = max(0.0, (now_ts - (f_obj.atime or f_obj.mtime or now_ts)) / 86400.0)
+                effective_mtime = f_obj.mtime if f_obj.mtime is not None else now_ts
+                effective_atime = f_obj.atime if f_obj.atime is not None else effective_mtime
+                age_mod_days = max(0.0, (now_ts - effective_mtime) / 86400.0)
+                age_acc_days = max(0.0, (now_ts - effective_atime) / 86400.0)
                 decay = 0.7 * math.exp(-0.005 * age_mod_days) + 0.3 * math.exp(-0.01 * age_acc_days)
                 final_score = round(cand["raw_score"] * decay, 4)
                 scored_keys.append((final_score, (file_id, page_num), cand))
@@ -2194,16 +2237,32 @@ class KruschFSClient:
                 cutoff = time.time() - (float(modified_within_hours) * 3600.0)
                 q = q.filter(FSFile.mtime >= cutoff)
 
-            rows = q.order_by(FSFile.mtime.desc()).all()
+            effective_limit = max(1, int(limit))
             if find_duplicates:
+                rows = q.order_by(FSFile.mtime.desc()).all()
                 hash_counts: Dict[str, int] = {}
                 for r in rows:
                     hash_counts[r.file_hash] = hash_counts.get(r.file_hash, 0) + 1
-                rows = [r for r in rows if hash_counts.get(r.file_hash, 0) > 1]
+                selected_rows = [r for r in rows if hash_counts.get(r.file_hash, 0) > 1][:effective_limit]
+            else:
+                selected_rows = q.order_by(FSFile.mtime.desc()).limit(effective_limit).all()
+
+            mem_counts: Dict[int, int] = {}
+            if selected_rows:
+                selected_ids = [r.id for r in selected_rows]
+                for i in range(0, len(selected_ids), 500):
+                    batch_ids = selected_ids[i : i + 500]
+                    for fid, cnt in (
+                        db.query(PageMemory.file_id, func.count(PageMemory.id))
+                        .filter(PageMemory.file_id.in_(batch_ids))
+                        .group_by(PageMemory.file_id)
+                        .all()
+                    ):
+                        mem_counts[int(fid)] = int(cnt)
 
             results: List[FileLocationHit] = []
-            for r in rows[: max(1, int(limit))]:
-                mem_cnt = db.query(PageMemory).filter(PageMemory.file_id == r.id).count()
+            for r in selected_rows:
+                mem_cnt = mem_counts.get(r.id, 0)
                 results.append(
                     FileLocationHit(
                         host_node=r.host_node,

@@ -1060,4 +1060,52 @@ def test_mcp_search_error_classifies_validation_and_redacts_internal_paths(fs_en
     assert any("krusch_fs_search failed" in rec.message for rec in caplog.records)
 
 
+def test_astra_audit_regressions_page_numbering_validation_and_search(fs_env, tmp_path, monkeypatch):
+    from krusch_fs.client import InvalidPageNumberError, PageNumberOutOfRangeError, _validate_page_number
+    from krusch_fs.shield import parse_os_file_with_nexus
+    from krusch_fs.models import PrivacyLevel
+    from krusch_fs import cli as fs_cli, mcp as fs_mcp
+
+    client, _ = fs_env
+
+    # #1: Blank preamble must not leave page 1 missing
+    md = tmp_path / "blank_preamble.md"
+    md.write_text("\n\n# First Heading\n\nAlpha    beta content line.\n", encoding="utf-8")
+    parsed, _ = parse_os_file_with_nexus(str(md), PrivacyLevel.STANDARD, "hash123")
+    assert len(parsed.pages) == 1
+    assert parsed.pages[0].index == 1
+
+    # #2: Fractional/bool/non-numeric/oversized/64-bit-overflow page numbers rejected
+    for bad in (1.9, True, False, "1.5", float("nan"), float("inf"), "9" * 4301):
+        with pytest.raises(InvalidPageNumberError):
+            _validate_page_number(bad)
+    with pytest.raises(PageNumberOutOfRangeError):
+        _validate_page_number(2**63)
+    assert _validate_page_number(2.0) == 2
+    assert _validate_page_number("3") == 3
+
+    # #3 & #4 & #12: include_memories=False excludes memory-only candidates; exact whitespace span anchored
+    client.index_file(str(md))
+    mem = client.remember_on_page(
+        str(md),
+        page_number=1,
+        memory_content="UNIQUE_MEM_TOKEN_98765",
+        quoted_sentence="Alpha beta",
+        category="fact",
+    )
+    assert mem.quoted_sentence == "Alpha    beta"
+    hits_with_mem = client.search("UNIQUE_MEM_TOKEN_98765", include_memories=True)
+    assert hits_with_mem
+    hits_no_mem = client.search("UNIQUE_MEM_TOKEN_98765", include_memories=False)
+    assert hits_no_mem == []
+
+    # #14: CLI exit code 1 and MCP partial_error on node-level error
+    monkeypatch.setattr(fs_mcp, "get_client", lambda: client)
+    mcp_out = json.loads(fs_mcp.krusch_fs_sync(action="sync_fleet", node="nonexistent_node_xyz"))
+    assert mcp_out["status"] == "partial_error"
+    exit_code = fs_cli.main(["sync-fleet", "--nodes", "nonexistent_node_xyz"])
+    assert exit_code == 1
+
+
+
 

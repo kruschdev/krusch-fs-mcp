@@ -180,15 +180,17 @@ def fast_hash(fpath, size_b, privacy, st_ino, st_mtime):
         return f"vault_locked:{st_ino}:{size_b}:{int(st_mtime)}"
     h = hashlib.sha256()
     try:
-        if size_b <= 2 * 1024 * 1024:
+        if size_b <= 20 * 1024 * 1024:
             with open(fpath, "rb") as f:
                 while chunk := f.read(65536):
                     h.update(chunk)
             return h.hexdigest()
-        h.update(f"sampled:{size_b}:".encode())
+        h.update(f"sampled:{size_b}:".encode("utf-8"))
         with open(fpath, "rb") as f:
             h.update(f.read(65536))
             f.seek(size_b // 2)
+            h.update(f.read(65536))
+            f.seek(max(0, size_b - 65536))
             h.update(f.read(65536))
     except (OSError, ValueError):
         return f"stat:{st_ino}:{size_b}:{int(st_mtime)}"

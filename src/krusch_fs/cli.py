@@ -106,6 +106,8 @@ def main(argv=None) -> int:
         nodes_list = [n.strip() for n in args.nodes.split(",") if n.strip()] if args.nodes else None
         rep = client.sync_fleet(nodes=nodes_list)
         print(json.dumps(rep.model_dump(), indent=2))
+        if any(n.status == "error" for n in rep.nodes):
+            return 1
     elif args.cmd == "scan":
         rep = client.scan_path(args.path, workspace=args.workspace, host_node=args.node)
         print(json.dumps(rep.model_dump(), indent=2))
