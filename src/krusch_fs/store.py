@@ -41,6 +41,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship
+from sqlalchemy.pool import StaticPool
 
 try:
     from krusch_nexus.store import UniversalVector
@@ -92,7 +93,27 @@ logger = logging.getLogger("krusch_fs.store")
 Base = declarative_base()
 
 _STRUCT_CACHE: Dict[int, struct.Struct] = {1024: struct.Struct("<1024f")}
-_FTS5_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}")
+_FTS5_TOKEN_RE = re.compile(r"\w{2,}", re.UNICODE)
+_INT64_SIGN_BIT = 1 << 63
+_UINT64_MOD = 1 << 64
+
+
+def encode_inode_for_db(inode: int) -> int:
+    """Reversibly map an unsigned 64-bit inode into signed BIGINT range."""
+    if isinstance(inode, bool) or not isinstance(inode, int):
+        raise ValueError(f"inode must be an int, got {type(inode).__name__}")
+    if inode < 0 or inode >= _UINT64_MOD:
+        raise ValueError(f"inode out of uint64 range: {inode}")
+    return inode - _UINT64_MOD if inode >= _INT64_SIGN_BIT else inode
+
+
+def decode_inode_from_db(stored: int) -> int:
+    """Recover the original unsigned 64-bit inode from a stored signed BIGINT."""
+    if isinstance(stored, bool) or not isinstance(stored, int):
+        raise ValueError(f"stored inode must be an int, got {type(stored).__name__}")
+    if stored < -_INT64_SIGN_BIT or stored >= _INT64_SIGN_BIT:
+        raise ValueError(f"stored inode out of int64 range: {stored}")
+    return stored + _UINT64_MOD if stored < 0 else stored
 
 
 def _get_float32_struct(dim: int) -> struct.Struct:
@@ -156,38 +177,40 @@ def resolve_stored_vector(
     row_tag = row_embed_model.strip() if isinstance(row_embed_model, str) else ""
     if row_tag and row_tag != expected_model_tag:
         return None
+    if not (
+        row_tag == expected_model_tag
+        or (not row_tag and expected_model_tag.startswith("deterministic:"))
+    ):
+        return None
 
     if isinstance(embedding_blob, (bytes, bytearray, memoryview)) and len(embedding_blob) == dim * 4:
         return unpack_float32_vector(bytes(embedding_blob), dim=dim)
 
     if legacy_embedding is not None:
-        if row_tag == expected_model_tag or (
-            not row_tag and expected_model_tag.startswith("deterministic:")
-        ):
-            legacy_vec: Any = legacy_embedding
-            if isinstance(legacy_vec, str):
-                try:
-                    legacy_vec = json.loads(legacy_vec)
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    return None
-            if isinstance(legacy_vec, array.array) and legacy_vec.typecode == "f":
-                if len(legacy_vec) == dim and all(math.isfinite(v) for v in legacy_vec):
-                    return legacy_vec
+        legacy_vec: Any = legacy_embedding
+        if isinstance(legacy_vec, str):
+            try:
+                legacy_vec = json.loads(legacy_vec)
+            except (json.JSONDecodeError, TypeError, ValueError):
                 return None
-            if isinstance(legacy_vec, (list, tuple)) or (
-                hasattr(legacy_vec, "__len__")
-                and hasattr(legacy_vec, "__iter__")
-                and not isinstance(legacy_vec, (str, bytes, bytearray, memoryview, dict))
-            ):
-                try:
-                    if len(legacy_vec) != dim:
-                        return None
-                    floats = [float(v) for v in legacy_vec if not isinstance(v, bool)]
-                    if len(floats) != dim or not all(math.isfinite(v) for v in floats):
-                        return None
-                    return array.array("f", floats)
-                except (TypeError, ValueError, OverflowError):
+        if isinstance(legacy_vec, array.array) and legacy_vec.typecode == "f":
+            if len(legacy_vec) == dim and all(math.isfinite(v) for v in legacy_vec):
+                return legacy_vec
+            return None
+        if isinstance(legacy_vec, (list, tuple)) or (
+            hasattr(legacy_vec, "__len__")
+            and hasattr(legacy_vec, "__iter__")
+            and not isinstance(legacy_vec, (str, bytes, bytearray, memoryview, dict))
+        ):
+            try:
+                if len(legacy_vec) != dim:
                     return None
+                floats = [float(v) for v in legacy_vec if not isinstance(v, bool)]
+                if len(floats) != dim or not all(math.isfinite(v) for v in floats):
+                    return None
+                return array.array("f", floats)
+            except (TypeError, ValueError, OverflowError):
+                return None
     return None
 
 
@@ -292,9 +315,9 @@ class FSPage(Base):
     page_number = Column(Integer, nullable=False, index=True)  # 1-based physical or logical page
     printed_page = Column(String(64), nullable=True)
     page_hash = Column(String(64), nullable=False, index=True)  # SHA-256 of normalized page text
-    section_header = Column(String(512), nullable=True)
-    locator = Column(String(512), nullable=True)
-    citation = Column(String(512), nullable=False)
+    section_header = Column(Text, nullable=True)
+    locator = Column(Text, nullable=True)
+    citation = Column(Text, nullable=False)
     page_text = Column(Text, nullable=False, default="")
     blocks_json = Column(Text, nullable=True)  # JSON-serialized ContentBlock list with bbox
     char_count = Column(Integer, nullable=False, default=0)
@@ -358,8 +381,8 @@ class PageMemory(Base):
     memory_key = Column(String(255), nullable=True, index=True)
     memory_content = Column(Text, nullable=False)
     quoted_sentence = Column(Text, nullable=False)
-    citation = Column(String(512), nullable=False)
-    locator = Column(String(512), nullable=True)
+    citation = Column(Text, nullable=False)
+    locator = Column(Text, nullable=True)
     bbox = Column(Text, nullable=True)  # JSON list [left, top, width, height]
     char_start = Column(Integer, nullable=True)
     char_end = Column(Integer, nullable=True)
@@ -385,39 +408,47 @@ def _migrate_sqlite_schema_and_fts5(engine) -> bool:
 
     has_pages = False
     has_memories = False
-    with engine.begin() as conn:
-        chunk_cols = {
-            row[1] for row in conn.execute(text("PRAGMA table_info(fs_chunks)")).fetchall()
-        }
-        if chunk_cols:
-            if "embedding_blob" not in chunk_cols:
-                conn.execute(text("ALTER TABLE fs_chunks ADD COLUMN embedding_blob BLOB"))
-            if "embed_model" not in chunk_cols:
-                conn.execute(text("ALTER TABLE fs_chunks ADD COLUMN embed_model VARCHAR(128)"))
-            conn.execute(
-                text("CREATE INDEX IF NOT EXISTS ix_fs_chunks_embed_model ON fs_chunks(embed_model)")
-            )
-
-        mem_cols = {
-            row[1] for row in conn.execute(text("PRAGMA table_info(page_memories)")).fetchall()
-        }
-        if mem_cols:
-            has_memories = True
-            if "embedding_blob" not in mem_cols:
-                conn.execute(text("ALTER TABLE page_memories ADD COLUMN embedding_blob BLOB"))
-            if "embed_model" not in mem_cols:
-                conn.execute(text("ALTER TABLE page_memories ADD COLUMN embed_model VARCHAR(128)"))
-            conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_page_memories_embed_model ON page_memories(embed_model)"
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        raw_conn = conn.connection.driver_connection
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            chunk_cols = {
+                row[1] for row in conn.execute(text("PRAGMA table_info(fs_chunks)")).fetchall()
+            }
+            if chunk_cols:
+                if "embedding_blob" not in chunk_cols:
+                    conn.execute(text("ALTER TABLE fs_chunks ADD COLUMN embedding_blob BLOB"))
+                if "embed_model" not in chunk_cols:
+                    conn.execute(text("ALTER TABLE fs_chunks ADD COLUMN embed_model VARCHAR(128)"))
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_fs_chunks_embed_model ON fs_chunks(embed_model)")
                 )
-            )
 
-        page_cols = {
-            row[1] for row in conn.execute(text("PRAGMA table_info(fs_pages)")).fetchall()
-        }
-        if page_cols:
-            has_pages = True
+            mem_cols = {
+                row[1] for row in conn.execute(text("PRAGMA table_info(page_memories)")).fetchall()
+            }
+            if mem_cols:
+                has_memories = True
+                if "embedding_blob" not in mem_cols:
+                    conn.execute(text("ALTER TABLE page_memories ADD COLUMN embedding_blob BLOB"))
+                if "embed_model" not in mem_cols:
+                    conn.execute(text("ALTER TABLE page_memories ADD COLUMN embed_model VARCHAR(128)"))
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_page_memories_embed_model ON page_memories(embed_model)"
+                    )
+                )
+
+            page_cols = {
+                row[1] for row in conn.execute(text("PRAGMA table_info(fs_pages)")).fetchall()
+            }
+            if page_cols:
+                has_pages = True
+            conn.exec_driver_sql("COMMIT")
+        except Exception:
+            if raw_conn is not None and getattr(raw_conn, "in_transaction", False):
+                conn.exec_driver_sql("ROLLBACK")
+            raise
 
     try:
         with engine.begin() as conn:
@@ -473,7 +504,7 @@ def _migrate_sqlite_schema_and_fts5(engine) -> bool:
                 fts_pages_cnt = (
                     conn.execute(text("SELECT count(*) FROM fs_pages_fts_docsize")).scalar() or 0
                 )
-                if pages_cnt > 0 and fts_pages_cnt == 0:
+                if pages_cnt != fts_pages_cnt:
                     conn.execute(text("INSERT INTO fs_pages_fts(fs_pages_fts) VALUES('rebuild')"))
 
             if has_memories:
@@ -528,7 +559,7 @@ def _migrate_sqlite_schema_and_fts5(engine) -> bool:
                 fts_mem_cnt = (
                     conn.execute(text("SELECT count(*) FROM page_memories_fts_docsize")).scalar() or 0
                 )
-                if mem_cnt > 0 and fts_mem_cnt == 0:
+                if mem_cnt != fts_mem_cnt:
                     conn.execute(
                         text("INSERT INTO page_memories_fts(page_memories_fts) VALUES('rebuild')")
                     )
@@ -566,17 +597,92 @@ def _migrate_postgres_bigint_columns(engine) -> bool:
     return True
 
 
+def _migrate_postgres_columns(engine) -> bool:
+    """
+    Idempotently migrate PostgreSQL columns:
+    - Widen fs_files.inode and size_bytes from INTEGER to BIGINT.
+    - Widen fs_pages.section_header/locator/citation and page_memories.locator/citation to TEXT.
+    - Add embedding_blob BYTEA and embed_model VARCHAR(128) (+ indexes) on fs_chunks and page_memories.
+    """
+    if getattr(engine.dialect, "name", "") != "postgresql":
+        return False
+    _migrate_postgres_bigint_columns(engine)
+    with engine.begin() as conn:
+        text_targets = [
+            ("fs_pages", ("section_header", "locator", "citation")),
+            ("page_memories", ("locator", "citation")),
+        ]
+        for table_name, cols in text_targets:
+            col_list = ", ".join(f"'{c}'" for c in cols)
+            rows = conn.execute(
+                text(
+                    f"""
+                    SELECT a.attname AS column_name,
+                           pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type
+                    FROM pg_catalog.pg_attribute a
+                    WHERE a.attrelid = to_regclass('{table_name}')
+                      AND a.attname IN ({col_list})
+                      AND NOT a.attisdropped
+                    """
+                )
+            ).fetchall()
+            for col_name, data_type in rows:
+                if col_name in cols and str(data_type).lower().startswith("character varying"):
+                    conn.execute(text(f"ALTER TABLE {table_name} ALTER COLUMN {col_name} TYPE TEXT"))
+
+        for table_name in ("fs_chunks", "page_memories"):
+            existing_cols = {
+                row[0]
+                for row in conn.execute(
+                    text(
+                        f"""
+                        SELECT a.attname
+                        FROM pg_catalog.pg_attribute a
+                        WHERE a.attrelid = to_regclass('{table_name}')
+                          AND a.attnum > 0
+                          AND NOT a.attisdropped
+                        """
+                    )
+                ).fetchall()
+            }
+            if existing_cols:
+                if "embedding_blob" not in existing_cols:
+                    conn.execute(
+                        text(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS embedding_blob BYTEA")
+                    )
+                if "embed_model" not in existing_cols:
+                    conn.execute(
+                        text(
+                            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS embed_model VARCHAR(128)"
+                        )
+                    )
+                conn.execute(
+                    text(
+                        f"CREATE INDEX IF NOT EXISTS ix_{table_name}_embed_model ON {table_name}(embed_model)"
+                    )
+                )
+    return True
+
+
 def create_db_session_factory(db_url: str):
     """Initialize SQLite WAL or PostgreSQL engine, create tables, and migrate SQLite FTS5/BLOB columns."""
     if db_url.startswith("sqlite"):
+        is_memory_sqlite = db_url in ("sqlite://", "sqlite:///:memory:")
         if db_url.startswith("sqlite:///"):
             db_path = db_url.replace("sqlite:///", "", 1).split("?", 1)[0]
-            if db_path and db_path != ":memory:" and not db_path.startswith("file:"):
+            if not db_path or db_path == ":memory:":
+                is_memory_sqlite = True
+            elif db_path.startswith("file:"):
+                if "mode=memory" in db_url:
+                    is_memory_sqlite = True
+            else:
                 Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        engine = create_engine(
-            db_url,
-            connect_args={"check_same_thread": False, "timeout": 10.0},
-        )
+        engine_kwargs: Dict[str, Any] = {
+            "connect_args": {"check_same_thread": False, "timeout": 10.0},
+        }
+        if is_memory_sqlite:
+            engine_kwargs["poolclass"] = StaticPool
+        engine = create_engine(db_url, **engine_kwargs)
 
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragma(dbapi_connection, connection_record):
@@ -593,5 +699,5 @@ def create_db_session_factory(db_url: str):
     if db_url.startswith("sqlite"):
         _migrate_sqlite_schema_and_fts5(engine)
     elif getattr(engine.dialect, "name", "") == "postgresql":
-        _migrate_postgres_bigint_columns(engine)
+        _migrate_postgres_columns(engine)
     return engine, sessionmaker(autocommit=False, autoflush=False, bind=engine)

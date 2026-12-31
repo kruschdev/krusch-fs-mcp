@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import List, Tuple, Optional, Dict, Any
 
 import sys
+from dataclasses import dataclass, field
 
 try:
     from krusch_nexus import (
@@ -47,11 +48,87 @@ except ImportError:
             parse_file,
             format_citation,
         )
-    except ImportError as _exc:
-        raise RuntimeError(
-            "krusch_nexus is required for client operations; install with "
-            "'pip install krusch-nexus' or enable the 'krusch_nexus' extra."
-        ) from _exc
+    except ImportError:
+        parse_file = None  # type: ignore[assignment]
+
+        @dataclass
+        class StructuredLocator:  # type: ignore[no-redef]
+            page: Optional[int] = None
+            pdf_page: Optional[int] = None
+            printed_page: Optional[str] = None
+            locator_str: Optional[str] = None
+            header: Optional[str] = None
+            char_span: Optional[Tuple[int, int]] = None
+
+            @classmethod
+            def from_raw(
+                cls,
+                page: Optional[int] = None,
+                pdf_page: Optional[int] = None,
+                printed_page: Optional[str] = None,
+                locator_str: Optional[str] = None,
+                header: Optional[str] = None,
+                char_span: Optional[Tuple[int, int]] = None,
+                **_: Any,
+            ) -> "StructuredLocator":
+                return cls(
+                    page=page,
+                    pdf_page=pdf_page,
+                    printed_page=printed_page,
+                    locator_str=locator_str,
+                    header=header,
+                    char_span=char_span,
+                )
+
+        @dataclass
+        class ContentBlock:  # type: ignore[no-redef]
+            text: str = ""
+            block_type: str = "paragraph"
+            char_start: Optional[int] = None
+            char_end: Optional[int] = None
+            bbox: Optional[List[float]] = None
+
+        @dataclass
+        class PageData:  # type: ignore[no-redef]
+            index: Optional[int] = 1
+            pdf_page: Optional[int] = 1
+            printed_page: Optional[str] = None
+            locator: Optional[str] = None
+            structured_locator: Optional[StructuredLocator] = None
+            text: str = ""
+            digital_text: Optional[str] = None
+            blocks: List[ContentBlock] = field(default_factory=list)
+            char_count: int = 0
+            ocr_applied: bool = False
+            confidence: Optional[float] = None
+
+        @dataclass
+        class ParserResult:  # type: ignore[no-redef]
+            filename: str = ""
+            mime: str = "text/plain"
+            detected_mime: str = "text/plain"
+            file_hash: str = ""
+            parser_name: str = "stdlib-fallback"
+            parser_version: str = "stdlib-fallback@1.0"
+            pages: List[PageData] = field(default_factory=list)
+
+        def format_citation(  # type: ignore[no-redef]
+            filename: str,
+            pdf_page: Optional[int] = None,
+            printed_page: Optional[str] = None,
+            locator: Optional[str] = None,
+            header: Optional[str] = None,
+            **_: Any,
+        ) -> str:
+            parts = [filename]
+            if pdf_page is not None:
+                parts.append(f"p.{pdf_page}")
+            elif printed_page:
+                parts.append(f"p.{printed_page}")
+            sec = header or locator
+            if sec:
+                parts.append(str(sec))
+            return " ".join(parts)
 
 from .models import WorkspaceZone, PrivacyLevel
 
@@ -159,12 +236,16 @@ METADATA_ONLY_EXTENSIONS = {
 }
 
 ENV_KEY_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+_COMMENTED_ENV_ASSIGN_RE = re.compile(r"^\s*#\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=")
 CONFIG_STANZA_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
 MD_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
 SYSTEMD_DIRECTIVE_RE = re.compile(
     r"^\s*(ExecStart|ExecStartPre|WorkingDirectory|EnvironmentFile|ListenStream|Port)\s*=\s*(.+)$"
 )
 SYSTEMD_ENV_DIRECTIVE_RE = re.compile(r"^(\s*Environment\s*=\s*)(.+)$")
+_SYSTEMD_KEY_PREFIX_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
+_SYSTEMD_UNIT_EXTS = (".service", ".timer", ".socket", ".mount", ".target")
+_PAGER_TEXT_EXTS = (".md", ".service", ".timer", ".socket", ".mount", ".target", ".conf", ".ini", ".toml", ".yaml", ".yml", ".log")
 
 PRIVACY_RESTRICTIVENESS = {
     PrivacyLevel.STANDARD: 0,
@@ -180,6 +261,8 @@ def most_restrictive_privacy_level(p1: PrivacyLevel, p2: PrivacyLevel) -> Privac
 
 
 def _has_unescaped_delim(text: str, delim: str) -> bool:
+    if delim in ("'", "'''"):
+        return delim in text
     i = 0
     n = len(text)
     while i < n:
@@ -203,22 +286,113 @@ def _detect_unclosed_quote_delim(raw_val: str) -> Optional[str]:
     return None
 
 
+def _ends_with_unescaped_backslash(line: str) -> bool:
+    s = line.rstrip("\r\n")
+    count = 0
+    i = len(s) - 1
+    while i >= 0 and s[i] == "\\":
+        count += 1
+        i -= 1
+    return (count % 2) == 1
+
+
+def _redact_systemd_env_rhs(rhs: str) -> Tuple[str, bool]:
+    """Redact KEY=value entries on a systemd Environment= RHS, returning (redacted, found_key)."""
+    out: List[str] = []
+    i = 0
+    n = len(rhs)
+    found_key = False
+    while i < n:
+        if rhs[i].isspace():
+            out.append(rhs[i])
+            i += 1
+            continue
+        # Preserve trailing unescaped line-continuation backslash
+        if rhs[i] == "\\" and i == n - 1:
+            out.append("\\")
+            i += 1
+            continue
+        ch = rhs[i]
+        if ch in ('"', "'"):
+            quote = ch
+            j = i + 1
+            while j < n:
+                if quote == '"' and rhs[j] == "\\":
+                    j += 2
+                    continue
+                if rhs[j] == quote:
+                    break
+                j += 1
+            inner = rhs[i + 1 : j]
+            closed = j < n and rhs[j] == quote
+            km = _SYSTEMD_KEY_PREFIX_RE.match(inner)
+            if km:
+                found_key = True
+                out.append(f"{quote}{km.group(1)}=[REDACTED]{quote if closed else ''}")
+            else:
+                out.append(rhs[i : (j + 1 if closed else n)])
+            i = j + 1 if closed else n
+        else:
+            j = i
+            while j < n and not rhs[j].isspace():
+                if rhs[j] == "\\" and j == n - 1:
+                    break
+                j += 1
+            tok = rhs[i:j]
+            km = _SYSTEMD_KEY_PREFIX_RE.match(tok)
+            if km:
+                found_key = True
+                out.append(f"{km.group(1)}=[REDACTED]")
+            else:
+                out.append(tok)
+            i = j
+    return "".join(out), found_key
+
+
 def _redact_systemd_env_line(line: str) -> str:
     m = SYSTEMD_ENV_DIRECTIVE_RE.match(line)
     if not m:
         return line
     prefix, rhs = m.group(1), m.group(2)
-    redacted_rhs = re.sub(
-        r'(["\'])([A-Za-z_][A-Za-z0-9_]*)=(?:(?!\1).)*\1',
-        r"\1\2=[REDACTED]\1",
-        rhs,
-    )
-    redacted_rhs = re.sub(
-        r'(?<![A-Za-z0-9_"\'=])([A-Za-z_][A-Za-z0-9_]*)=([^\s"\']+)',
-        lambda match: f"{match.group(1)}=[REDACTED]" if match.group(2) != "[REDACTED]" else match.group(0),
-        redacted_rhs,
-    )
+    redacted_rhs, _ = _redact_systemd_env_rhs(rhs)
     return f"{prefix}{redacted_rhs}"
+
+
+def _redact_systemd_env_continuation_line(line: str) -> str:
+    if not line.strip():
+        return line
+    lead_len = len(line) - len(line.lstrip())
+    lead = line[:lead_len]
+    body = line[lead_len:]
+    has_cont = _ends_with_unescaped_backslash(body)
+    redacted_body, found_key = _redact_systemd_env_rhs(body)
+    if found_key:
+        return f"{lead}{redacted_body}"
+    return f"{lead}[REDACTED] \\" if has_cont else f"{lead}[REDACTED]"
+
+
+def _redact_env_comment_line(line: str) -> str:
+    if _COMMENTED_ENV_ASSIGN_RE.match(line) or scan_for_secret_leak(line) is not None:
+        return "# [REDACTED_COMMENT]"
+    return line
+
+
+def _read_text_with_encoding_fallback(file_path: str) -> str:
+    """Read text preferring utf-8-sig, then utf-8, then latin-1; propagate OSError/PermissionError."""
+    for enc in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            with open(file_path, "r", encoding=enc) as f:
+                return f.read()
+        except UnicodeDecodeError:
+            continue
+    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def is_env_filename(name: str) -> bool:
+    """Return True for canonical .env filenames (case-insensitive), ignoring prose names like notes.environment.md."""
+    low = posixpath.basename((name or "").replace("\\", "/").strip()).lower()
+    return low == ".env" or low.startswith(".env.") or low.endswith(".env")
 
 
 _SECRET_LEAK_PATTERNS: List[Tuple[re.Pattern, str]] = [
@@ -293,15 +467,19 @@ def scan_for_secret_leak(text: str) -> Optional[str]:
     return None
 
 
-def compute_fast_file_hash(file_path: str, size_bytes: Optional[int] = None) -> str:
+def compute_fast_file_hash(
+    file_path: str,
+    size_bytes: Optional[int] = None,
+    max_parse_bytes: int = 50 * 1024 * 1024,
+) -> str:
     """
-    Compute full SHA-256 for files <= 20MB, or a deterministic sampled SHA-256
-    (head 64KB + middle 64KB + tail 64KB + size) for large binary files.
+    Compute full SHA-256 for files <= max_parse_bytes (default 50MB), or a deterministic
+    sampled SHA-256 (head 64KB + middle 64KB + tail 64KB + size) for larger files.
     """
     if size_bytes is None:
         size_bytes = os.path.getsize(file_path)
     hasher = hashlib.sha256()
-    if size_bytes <= 20 * 1024 * 1024:
+    if size_bytes <= max_parse_bytes:
         with open(file_path, "rb") as f:
             while chunk := f.read(65536):
                 hasher.update(chunk)
@@ -318,8 +496,8 @@ def compute_fast_file_hash(file_path: str, size_bytes: Optional[int] = None) -> 
 
 
 def compute_page_hash(text: str) -> str:
-    """Compute canonical SHA-256 hash of normalized page text for per-page drift tracking."""
-    normalized = "\n".join(line.rstrip() for line in (text or "").strip().splitlines())
+    """Compute canonical SHA-256 hash of page text (normalizing CRLF/CR to LF only)."""
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
@@ -350,12 +528,31 @@ def is_git_repo_root(dir_path: str) -> bool:
     return os.path.exists(os.path.join(dir_path, ".git"))
 
 
+def find_git_repo_root(dir_path: str) -> Optional[str]:
+    """Return dir_path or the nearest enclosing ancestor directory containing .git, or None."""
+    cur = os.path.abspath(dir_path)
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
 def classify_workspace_zone(file_path: str, explicit_workspace: Optional[str] = None) -> str:
     """Map an OS path to one of the 3 canonical isolated workspaces (or explicit override)."""
     if explicit_workspace:
         return explicit_workspace
     norm = os.path.abspath(file_path)
-    if norm.startswith("/etc/") or "/.config/" in norm or norm.endswith(".service") or ".env" in os.path.basename(norm):
+    if (
+        norm.startswith("/etc/")
+        or "/.config/" in norm
+        or norm.lower().endswith(_SYSTEMD_UNIT_EXTS)
+        or is_env_filename(os.path.basename(norm))
+    ):
         return WorkspaceZone.SYSTEM_CONFIG.value
     return WorkspaceZone.USER_DOCS.value
 
@@ -375,13 +572,7 @@ def classify_privacy_level(file_path: str, size_bytes: int, max_parse_bytes: int
     if ".gnupg" in parts:
         return PrivacyLevel.VAULT_LOCKED
 
-    if (
-        lower_name == ".env"
-        or lower_name.startswith(".env.")
-        or lower_name.endswith(".env")
-        or "credentials" in lower_name
-        or "secret" in lower_name
-    ):
+    if is_env_filename(name) or "credentials" in lower_name or "secret" in lower_name:
         # Note: .env.example files are safe, still redact values to be 100% air-gap safe
         return PrivacyLevel.KEYS_ONLY
 
@@ -397,22 +588,18 @@ def redact_env_content_to_pages(file_path: str, filename: str, file_hash: str) -
     Every secret value is replaced with [REDACTED], preserving 1-based line numbers
     and extracting deterministic slot records so agents can find which file/page defines a key.
     """
-    raw_lines: List[str] = []
-    for enc in ("utf-8", "utf-8-sig", "latin-1"):
-        try:
-            with open(file_path, "r", encoding=enc) as f:
-                raw_lines = f.read().splitlines()
-            break
-        except Exception:
-            continue
+    raw_lines = _read_text_with_encoding_fallback(file_path).splitlines()
 
     redacted_lines: List[str] = []
     extracted_slots: List[Dict[str, Any]] = []
     in_multiline_quote: Optional[str] = None
+    cursor = 0
 
     for line_idx, line in enumerate(raw_lines, start=1):
         if in_multiline_quote is not None:
-            redacted_lines.append("# [REDACTED_MULTILINE]")
+            redacted_line = "# [REDACTED_MULTILINE]"
+            redacted_lines.append(redacted_line)
+            cursor += len(redacted_line) + 1
             if _has_unescaped_delim(line, in_multiline_quote):
                 in_multiline_quote = None
             continue
@@ -430,27 +617,29 @@ def redact_env_content_to_pages(file_path: str, filename: str, file_hash: str) -
                 "memory_content": f"Environment variable '{key_name}' is defined in {filename} (line {line_idx}).",
                 "quoted_sentence": redacted_line,
                 "locator": f"Environment Keys > Line {line_idx}",
-                "char_start": 0,
-                "char_end": len(redacted_line),
+                "char_start": cursor,
+                "char_end": cursor + len(redacted_line),
             })
             redacted_lines.append(redacted_line)
-        elif line.strip().startswith("#") or not line.strip():
+            cursor += len(redacted_line) + 1
+        elif line.strip().startswith("#"):
+            redacted_line = _redact_env_comment_line(line)
+            redacted_lines.append(redacted_line)
+            cursor += len(redacted_line) + 1
+        elif not line.strip():
             redacted_lines.append(line)
+            cursor += len(line) + 1
         else:
             redacted_line = f"# [REDACTED_LINE_{line_idx}]"
             redacted_lines.append(redacted_line)
+            cursor += len(redacted_line) + 1
 
-    full_text = "\n".join(redacted_lines).strip() or f"# Empty env file: {filename}"
-    search_from = 0
+    joined = "\n".join(redacted_lines)
+    leading_trim = len(joined) - len(joined.lstrip())
+    full_text = joined.strip() or f"# Empty env file: {filename}"
     for slot in extracted_slots:
-        q = slot["quoted_sentence"]
-        pos = full_text.find(q, search_from)
-        if pos < 0:
-            pos = full_text.find(q)
-        if pos >= 0:
-            slot["char_start"] = pos
-            slot["char_end"] = pos + len(q)
-            search_from = pos + len(q)
+        slot["char_start"] = max(0, slot["char_start"] - leading_trim)
+        slot["char_end"] = max(slot["char_start"], slot["char_end"] - leading_trim)
 
     locator = "Environment Keys (Values Redacted)"
     struct_loc = StructuredLocator.from_raw(
@@ -501,8 +690,20 @@ def _segment_unpaged_text_into_pages(
     Also extracts deterministic config/systemd slots where present.
     """
     raw_lines = (text or "").splitlines()
-    if filename.lower().endswith((".service", ".timer", ".socket", ".mount")) or "[Service]" in (text or ""):
-        lines = [_redact_systemd_env_line(ln) for ln in raw_lines]
+    env_cont_line_nums = set()
+    if filename.lower().endswith(_SYSTEMD_UNIT_EXTS) or "[Service]" in (text or ""):
+        lines: List[str] = []
+        in_env_cont = False
+        for line_num, ln in enumerate(raw_lines, start=1):
+            if SYSTEMD_ENV_DIRECTIVE_RE.match(ln):
+                lines.append(_redact_systemd_env_line(ln))
+                in_env_cont = _ends_with_unescaped_backslash(ln)
+            elif in_env_cont:
+                env_cont_line_nums.add(line_num)
+                lines.append(_redact_systemd_env_continuation_line(ln))
+                in_env_cont = _ends_with_unescaped_backslash(ln)
+            else:
+                lines.append(ln)
     else:
         lines = raw_lines
     if not lines:
@@ -528,7 +729,7 @@ def _segment_unpaged_text_into_pages(
     is_markdown_like = filename.lower().endswith((".md", ".markdown", ".txt"))
     for line_num, line in enumerate(lines, start=1):
         md_m = MD_HEADING_RE.match(line) if is_markdown_like else None
-        stanza_m = CONFIG_STANZA_RE.match(line)
+        stanza_m = None if line_num in env_cont_line_nums else CONFIG_STANZA_RE.match(line)
         if md_m:
             if current_lines:
                 sections.append((current_header, current_lines))
@@ -556,7 +757,9 @@ def _segment_unpaged_text_into_pages(
     auto_slots: List[Dict[str, Any]] = []
 
     for sec_header, sec_lines in sections:
-        page_text = "\n".join(ln for _, ln in sec_lines).strip()
+        page_joined = "\n".join(ln for _, ln in sec_lines)
+        leading_trim = len(page_joined) - len(page_joined.lstrip())
+        page_text = page_joined.strip()
         if not page_text:
             continue
         page_idx = len(pages) + 1
@@ -592,14 +795,16 @@ def _segment_unpaged_text_into_pages(
             )
         )
 
-        # Extract deterministic systemd/config directives on this page
+        # Extract deterministic systemd/config directives on this page with exact offsets
+        line_offset = 0
         for _, raw_ln in sec_lines:
             dm = SYSTEMD_DIRECTIVE_RE.match(raw_ln)
             if dm:
                 directive_key = dm.group(1)
                 directive_val = dm.group(2).strip()
+                lead_ws = len(raw_ln) - len(raw_ln.lstrip())
                 quoted = raw_ln.strip()
-                pos = page_text.find(quoted)
+                start_pos = max(0, line_offset + lead_ws - leading_trim)
                 auto_slots.append({
                     "page_number": page_idx,
                     "category": "config_rule",
@@ -607,9 +812,10 @@ def _segment_unpaged_text_into_pages(
                     "memory_content": f"{filename} ({sec_header}) sets {directive_key}={directive_val}",
                     "quoted_sentence": quoted,
                     "locator": sec_header,
-                    "char_start": pos if pos >= 0 else 0,
-                    "char_end": (pos + len(quoted)) if pos >= 0 else len(quoted),
+                    "char_start": start_pos,
+                    "char_end": start_pos + len(quoted),
                 })
+            line_offset += len(raw_ln) + 1
 
     if not pages:
         loc = StructuredLocator.from_raw(page=1, pdf_page=1, header="Page 1", locator_str="Page 1")
@@ -672,15 +878,8 @@ def parse_os_file_with_nexus(
 
     ext = os.path.splitext(filename)[1].lower()
     # For markdown, systemd units, config files, and logs, use our heading/stanza pager
-    if ext in (".md", ".service", ".timer", ".conf", ".ini", ".toml", ".yaml", ".yml", ".log"):
-        raw_text = ""
-        for enc in ("utf-8", "utf-8-sig", "latin-1"):
-            try:
-                with open(file_path, "r", encoding=enc) as f:
-                    raw_text = f.read()
-                break
-            except Exception:
-                continue
+    if ext in _PAGER_TEXT_EXTS:
+        raw_text = _read_text_with_encoding_fallback(file_path)
         pages, auto_slots = _segment_unpaged_text_into_pages(raw_text, filename)
         return (
             ParserResult(
@@ -695,9 +894,28 @@ def parse_os_file_with_nexus(
             auto_slots,
         )
 
+    # Standalone fallback when krusch_nexus is not installed
+    if parse_file is None:
+        raw_text = _read_text_with_encoding_fallback(file_path)
+        pages, auto_slots = _segment_unpaged_text_into_pages(raw_text, filename)
+        return (
+            ParserResult(
+                filename=filename,
+                mime="text/plain",
+                detected_mime="text/plain",
+                file_hash=file_hash,
+                parser_name="stdlib-text-fallback",
+                parser_version="stdlib-text-fallback@1.0",
+                pages=pages,
+            ),
+            auto_slots,
+        )
+
     # Delegate directly to KruschNexus zero-config parse_file() for PDF, DOCX, CSV, HTML, EML, TXT
     try:
         res = parse_file(file_path, ocr_threshold=0, timeout=5.0)
+    except OSError:
+        raise
     except Exception as exc:
         summary_text = f"[UNPARSABLE_OR_ENCRYPTED] {filename}: {type(exc).__name__}"
         loc = StructuredLocator.from_raw(page=1, pdf_page=1, header="Unparsable", locator_str="Unparsable")
@@ -791,9 +1009,12 @@ def parse_remote_text_with_nexus(
         slots: List[Dict[str, Any]] = []
         redacted_lines: List[str] = []
         in_multiline_quote: Optional[str] = None
+        cursor = 0
         for line_idx, line in enumerate(text_content.splitlines(), start=1):
             if in_multiline_quote is not None:
-                redacted_lines.append("# [REDACTED_MULTILINE]")
+                redacted_line = "# [REDACTED_MULTILINE]"
+                redacted_lines.append(redacted_line)
+                cursor += len(redacted_line) + 1
                 if _has_unescaped_delim(line, in_multiline_quote):
                     in_multiline_quote = None
                 continue
@@ -810,25 +1031,28 @@ def parse_remote_text_with_nexus(
                     "memory_content": f"Environment variable '{key_name}' is defined in {filename} (line {line_idx}).",
                     "quoted_sentence": redacted_line,
                     "locator": f"Environment Keys > Line {line_idx}",
-                    "char_start": 0,
-                    "char_end": len(redacted_line),
+                    "char_start": cursor,
+                    "char_end": cursor + len(redacted_line),
                 })
                 redacted_lines.append(redacted_line)
-            elif line.strip().startswith("#") or not line.strip():
+                cursor += len(redacted_line) + 1
+            elif line.strip().startswith("#"):
+                redacted_line = _redact_env_comment_line(line)
+                redacted_lines.append(redacted_line)
+                cursor += len(redacted_line) + 1
+            elif not line.strip():
                 redacted_lines.append(line)
+                cursor += len(line) + 1
             else:
-                redacted_lines.append(f"# [REDACTED_LINE_{line_idx}]")
-        full_text = "\n".join(redacted_lines).strip() or f"# Empty env file: {filename}"
-        search_from = 0
+                redacted_line = f"# [REDACTED_LINE_{line_idx}]"
+                redacted_lines.append(redacted_line)
+                cursor += len(redacted_line) + 1
+        joined = "\n".join(redacted_lines)
+        leading_trim = len(joined) - len(joined.lstrip())
+        full_text = joined.strip() or f"# Empty env file: {filename}"
         for slot in slots:
-            q = slot["quoted_sentence"]
-            pos = full_text.find(q, search_from)
-            if pos < 0:
-                pos = full_text.find(q)
-            if pos >= 0:
-                slot["char_start"] = pos
-                slot["char_end"] = pos + len(q)
-                search_from = pos + len(q)
+            slot["char_start"] = max(0, slot["char_start"] - leading_trim)
+            slot["char_end"] = max(slot["char_start"], slot["char_end"] - leading_trim)
         loc = "Environment Keys (Values Redacted)"
         struct_loc = StructuredLocator.from_raw(
             page=1, pdf_page=1, locator_str=loc, header=loc, char_span=(0, len(full_text))

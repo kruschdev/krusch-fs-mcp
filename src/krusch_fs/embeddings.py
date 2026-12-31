@@ -23,7 +23,9 @@ try:
 except Exception:
     _tk_format_embedding_input = None
 
-TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
+TOKEN_RE = re.compile(r"\w{2,}", re.UNICODE)
+_CJK_SEQ_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
+_VALID_EMBED_BACKENDS = ("ollama", "deterministic")
 _SUMPROD = getattr(math, "sumprod", None)
 
 _EMBED_CACHE_MAX = 512
@@ -48,27 +50,38 @@ def clear_embed_cache() -> None:
         _EMBED_CACHE.clear()
 
 
-def _normalize_model_name(model: Optional[str]) -> str:
-    raw = (model or "").strip().lower()
+def _validate_embed_backend(backend: str) -> str:
+    norm = (backend or "").strip().lower()
+    if norm not in _VALID_EMBED_BACKENDS:
+        raise ValueError(
+            f"Invalid embed_backend {backend!r}; expected one of {_VALID_EMBED_BACKENDS}."
+        )
+    return norm
+
+
+def _strip_model_prefixes(model: Optional[str]) -> str:
+    raw = (model or "").strip()
     changed = True
     while changed:
         changed = False
+        lower = raw.lower()
         for prefix in ("ollama/", "models/"):
-            if raw.startswith(prefix):
+            if lower.startswith(prefix):
                 raw = raw[len(prefix):].strip()
                 changed = True
+                break
+    return raw
+
+
+def _normalize_model_name(model: Optional[str]) -> str:
+    raw = _strip_model_prefixes(model).lower()
     if raw.endswith(":latest"):
         raw = raw[:-7].strip()
     return raw or "snowflake-arctic-embed2"
 
 
 def _ollama_api_model_name(model: Optional[str]) -> str:
-    raw = (model or "").strip()
-    lower = raw.lower()
-    if lower.startswith("ollama/"):
-        raw = raw[7:].strip()
-    elif lower.startswith("models/"):
-        raw = raw[7:].strip()
+    raw = _strip_model_prefixes(model)
     return raw or "snowflake-arctic-embed2"
 
 
@@ -123,13 +136,27 @@ def _cache_put(key: Optional[Tuple[int, str, str, str, str, str]], vec: List[flo
             _EMBED_CACHE.popitem(last=False)
 
 
+def _tokenize_for_embedding(text: str) -> List[str]:
+    low = (text or "").lower()
+    tokens: List[str] = TOKEN_RE.findall(low)
+    for seq in _CJK_SEQ_RE.findall(low):
+        if len(seq) == 1:
+            tokens.append(seq)
+        else:
+            for ch in seq:
+                tokens.append(ch)
+            for i in range(len(seq) - 1):
+                tokens.append(seq[i : i + 2])
+    return tokens
+
+
 def _deterministic_token_vector(text: str, dim: int = 1024) -> List[float]:
     """
     Compute a normalized 1024-d feature-hashed vector from word unigrams and bigrams
-    so semantic/lexical cosine similarity works deterministically offline in <0.2ms.
+    (with Unicode and CJK character n-gram support) so similarity works offline in <0.2ms.
     """
     vec = [0.0] * dim
-    tokens = TOKEN_RE.findall((text or "").lower())
+    tokens = _tokenize_for_embedding(text)
     if not tokens:
         vec[0] = 1.0
         return vec
@@ -155,7 +182,7 @@ def canonical_embed_model_tag(
     model: str = "snowflake-arctic-embed2",
 ) -> str:
     """Return canonical vector-space tag for strict index/query model-space isolation."""
-    if (backend or "").strip().lower() != "ollama":
+    if _validate_embed_backend(backend) != "ollama":
         return "deterministic:blake2b-v1"
     norm = _normalize_model_name(model)
     return f"ollama:{norm}"
@@ -232,7 +259,7 @@ def calibrate_query_similarity(
         return 0.0
     if raw >= 1.0:
         return 1.0
-    if (backend or "").strip().lower() != "ollama":
+    if _validate_embed_backend(backend) != "ollama":
         return raw
 
     if query_vec is not None and len(query_vec) > 0:
@@ -311,7 +338,7 @@ def embed_text(
     In `ollama` mode, returns `None` on empty input or any daemon/validation failure
     (never falling back to `_deterministic_token_vector`).
     """
-    if (backend or "").strip().lower() != "ollama":
+    if _validate_embed_backend(backend) != "ollama":
         return _deterministic_token_vector(text, dim=dim)
 
     if not (text or "").strip():
@@ -398,7 +425,7 @@ def embed_batch(
     if not texts:
         return []
 
-    if (backend or "").strip().lower() != "ollama":
+    if _validate_embed_backend(backend) != "ollama":
         return [
             _deterministic_token_vector(t if (t or "").strip() else "", dim=dim)
             for t in texts

@@ -110,11 +110,41 @@ WRITE_IDEMPOTENT_ANNOTATIONS = ToolAnnotations(
 
 
 def _sanitize_mcp_error_message(err: Union[Exception, str]) -> str:
-    raw = (err if isinstance(err, str) else str(err)).strip() or err.__class__.__name__
+    raw = (err if isinstance(err, str) else str(err)).strip()
+    if not raw:
+        return "Unknown error"
     sanitized = re.sub(
-        r"/(?:home|mnt|var|tmp|etc|root|opt|srv|usr|run|Users)/[^\s'\"):]+",
-        "<redacted-path>",
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+        "<redacted-secret>",
         raw,
+        flags=re.DOTALL,
+    )
+    sanitized = re.sub(
+        r"://[^/\s:@]+:[^@\s]+@",
+        "://<redacted>@",
+        sanitized,
+    )
+    sanitized = re.sub(
+        r"\b(?:"
+        r"sk-ant-[A-Za-z0-9_-]{8,}"
+        r"|sk-live-[A-Za-z0-9_-]{8,}"
+        r"|sk_live_[A-Za-z0-9_-]{8,}"
+        r"|rk_live_[A-Za-z0-9_-]{8,}"
+        r"|sk-[A-Za-z0-9_-]{12,}"
+        r"|xai-[A-Za-z0-9_-]{8,}"
+        r"|ghp_[A-Za-z0-9]{16,}"
+        r"|github_pat_[A-Za-z0-9_]{16,}"
+        r"|AIza[0-9A-Za-z_-]{20,}"
+        r"|AKIA[0-9A-Z]{16}"
+        r"|xoxb-[A-Za-z0-9-]+"
+        r")",
+        "<redacted-secret>",
+        sanitized,
+    )
+    sanitized = re.sub(
+        r"/(?:home|mnt|var|tmp|etc|root|opt|srv|usr|run|Users)/[^\n\r'\")]+?(?=(?::\s|['\"\)\n\r]|$))",
+        "<redacted-path>",
+        sanitized,
     )
     return sanitized[:240]
 
@@ -263,20 +293,15 @@ def krusch_fs_remember_on_page(
     """Anchor a verified memory directly to a specific page of a file."""
     try:
         target_path = file_path or path
-        target_content = memory_content or note
+        raw_content = memory_content if memory_content is not None else note
+        target_content = (raw_content or "").strip()
+        target_quote = (quoted_sentence or "").strip()
         target_node = host_node or node
-        if not target_path or not target_content:
-            return json.dumps({"status": "error", "error": "file_path (or path) and memory_content (or note) are required."})
-        target_quote = quoted_sentence
-        if not target_quote:
-            page_view = get_client().read_page(
-                file_path=target_path,
-                page_number=page_number,
-                host_node=target_node,
-            )
-            p_text = getattr(page_view, "text", "") or ""
-            non_empty = [ln.strip() for ln in p_text.splitlines() if ln.strip()]
-            target_quote = non_empty[0] if non_empty else target_content
+        if not target_path or not target_content or not target_quote:
+            return json.dumps({
+                "status": "error",
+                "error": "file_path (or path), memory_content (or note), and quoted_sentence are required.",
+            })
         item = get_client().remember_on_page(
             file_path=target_path,
             page_number=page_number,
@@ -381,7 +406,11 @@ def krusch_fs_sync(
         if scan_targets and act == "status":
             act = "scan"
         if act == "status":
-            return json.dumps({"status": "success", "index": get_client().status()}, indent=2)
+            idx = get_client().status()
+            raw_db_url = idx.get("db_url")
+            if isinstance(raw_db_url, str) and raw_db_url.lower().startswith("sqlite"):
+                idx["db_url"] = "sqlite://<redacted-path>"
+            return json.dumps({"status": "success", "index": idx}, indent=2)
         if act == "sync_fleet":
             nodes_list: Optional[List[str]] = None
             if target_node:

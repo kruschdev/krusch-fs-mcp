@@ -10,7 +10,14 @@ import socket
 from pathlib import Path
 from enum import Enum
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+VALID_EMBED_BACKENDS = ("ollama", "deterministic")
+
+
+def _parse_bool_env(val: Optional[str]) -> bool:
+    """Parse boolean environment flags explicitly (1/true/yes vs 0/false/no/empty)."""
+    return (val or "").strip().lower() in ("1", "true", "yes")
 
 
 def _default_host_node() -> str:
@@ -29,8 +36,8 @@ def _default_embed_backend() -> str:
         return explicit.lower()
     if (
         os.getenv("PYTEST_CURRENT_TEST")
-        or os.getenv("CI")
-        or os.getenv("MOCK_EMBEDDINGS", "").strip() == "1"
+        or _parse_bool_env(os.getenv("CI"))
+        or _parse_bool_env(os.getenv("MOCK_EMBEDDINGS"))
     ):
         return "deterministic"
     if any(
@@ -91,6 +98,16 @@ class KruschFSConfig(BaseModel):
     )
     embed_dim: int = 1024
     max_parse_bytes: int = 50 * 1024 * 1024  # 50MB threshold before switching to metadata_only
+
+    @field_validator("embed_backend")
+    @classmethod
+    def _validate_embed_backend(cls, value: str) -> str:
+        norm = (value or "").strip().lower()
+        if norm not in VALID_EMBED_BACKENDS:
+            raise ValueError(
+                f"Invalid embed_backend {value!r}; expected one of {VALID_EMBED_BACKENDS}."
+            )
+        return norm
 
 
 class PageMemoryItem(BaseModel):
