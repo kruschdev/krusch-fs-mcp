@@ -41,7 +41,7 @@ Ensure `krusch_nexus` (consumed in Zero-Config Library Mode for 1-based page seg
 .venv/bin/python -c "import krusch_nexus" 2>/dev/null || .venv/bin/pip install -e ".[krusch_nexus]"
 ```
 
-Run the automated `pytest` verification suite (`28` tests covering FTS5 Porter stemming, Float32 vector packing, `.env` secret shield redaction, symlink/path-traversal guards, inode move tracking, PDF/DOCX page grounding, and all 6 MCP tool annotations):
+Run the automated `pytest` verification suite (`108` tests, or `86` standalone without `krusch_nexus`, covering FTS5 Porter stemming, Float32 vector packing, `.env` secret shield redaction, symlink/path-traversal guards, inode move tracking, PDF/DOCX page grounding, and all 6 MCP tool annotations):
 
 ```bash
 .venv/bin/pytest tests/ -v
@@ -116,6 +116,6 @@ Exposes 6 annotated MCP tools: `krusch_fs_search`, `krusch_fs_page_tree`, `krusc
 
 Share a concise status summary:
 1. **Virtual environment & database path**: Report the exact `.venv` path and SQLite store location (`$HOME/.krusch-fs/fs_memory.db`).
-2. **Verification status**: Confirm `.venv/bin/pytest tests/ -v` (`28/28` tests) and `.venv/bin/krusch-fs status` succeeded.
+2. **Verification status**: Confirm `.venv/bin/pytest tests/ -v` (`108/108` tests) and `.venv/bin/krusch-fs status` succeeded.
 3. **Embedding mode**: Note whether `krusch-fs` is using offline deterministic embeddings or local Ollama (`snowflake-arctic-embed2`).
 4. **Configured IDEs**: List the updated MCP config files and suggest testing in their next session with: `"Run krusch_fs_locate or krusch_fs_search to verify krusch-fs is connected."`
