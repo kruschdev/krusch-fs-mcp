@@ -963,3 +963,881 @@ def test_standalone_client_without_krusch_nexus(tmp_path):
     env["KRUSCH_NEXUS_PATH"] = "/nonexistent_nexus_path"
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True)
     assert "STANDALONE_OK" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# Dual-Audit R02 Regression Tests (Lens 2 union of Carbon + Astra)
+# ---------------------------------------------------------------------------
+
+
+def test_r02_remote_cross_root_and_partial_scan_hardlink_protection(fs_client, monkeypatch):
+    client, _, _ = fs_client
+    client.index_remote_entry(
+        "remote-r2",
+        {
+            "file_path": "/root_a/a.md",
+            "device_id": "10",
+            "inode": 5001,
+            "size_bytes": 40,
+            "mtime": 1700000001.0,
+            "atime": 1700000001.0,
+            "privacy_level": "standard",
+            "file_hash": "hash_5001",
+            "unchanged": False,
+            "text_content": "# Root A\nOriginal file in root A.\n",
+        },
+    )
+
+    # 1. Cross-root hardlink: /root_a/a.md is NOT under scanned_roots=["/root_b"]
+    client.index_remote_entry(
+        "remote-r2",
+        {
+            "file_path": "/root_b/b.md",
+            "device_id": "10",
+            "inode": 5001,
+            "size_bytes": 40,
+            "mtime": 1700000002.0,
+            "atime": 1700000002.0,
+            "privacy_level": "standard",
+            "file_hash": "hash_5001",
+            "unchanged": False,
+            "text_content": "# Root B\nHardlink in root B.\n",
+        },
+        seen_remote_paths={"/root_b/b.md"},
+        scanned_roots=["/root_b"],
+        resolved_roots={"/root_b": "/root_b"},
+    )
+    paths = {h.file_path for h in client.locate(host_node="remote-r2")}
+    assert paths == {"/root_a/a.md", "/root_b/b.md"}
+
+    # 2. Partial scan (complete=False) must NOT treat absent same-root path as confirmed gone
+    monkeypatch.setattr(
+        "krusch_fs.client.stream_remote_node_entries",
+        lambda **kw: RemoteScanResult(
+            [
+                {
+                    "file_path": "/root_a/c.md",
+                    "device_id": "10",
+                    "inode": 5001,
+                    "size_bytes": 40,
+                    "mtime": 1700000003.0,
+                    "atime": 1700000003.0,
+                    "privacy_level": "standard",
+                    "file_hash": "hash_5001",
+                    "unchanged": False,
+                    "text_content": "# Root A C\nPartial scan hardlink.\n",
+                }
+            ],
+            complete=False,
+            resolved_roots={"/root_a": "/root_a"},
+        ),
+    )
+    client.scan_remote_node("remote-r2", roots=["/root_a"], ssh_target_override="10.0.0.9")
+    paths_after_partial = {h.file_path for h in client.locate(host_node="remote-r2")}
+    assert "/root_a/a.md" in paths_after_partial
+    assert "/root_a/c.md" in paths_after_partial
+
+    # 3. Complete scan confirming /root_b/b.md is gone under /root_b renames it cleanly
+    monkeypatch.setattr(
+        "krusch_fs.client.stream_remote_node_entries",
+        lambda **kw: RemoteScanResult(
+            [
+                {
+                    "file_path": "/root_b/b_moved.md",
+                    "device_id": "10",
+                    "inode": 5001,
+                    "size_bytes": 40,
+                    "mtime": 1700000004.0,
+                    "atime": 1700000004.0,
+                    "privacy_level": "standard",
+                    "file_hash": "hash_5001",
+                    "unchanged": False,
+                    "text_content": "# Root B\nHardlink in root B.\n",
+                }
+            ],
+            complete=True,
+            resolved_roots={"/root_b": "/root_b"},
+        ),
+    )
+    client.scan_remote_node("remote-r2", roots=["/root_b"], ssh_target_override="10.0.0.9")
+    paths_after_complete = {h.file_path for h in client.locate(host_node="remote-r2")}
+    assert "/root_b/b.md" not in paths_after_complete
+    assert "/root_b/b_moved.md" in paths_after_complete
+
+
+def test_r02_remote_same_content_overwrite_identity_resolution(fs_client):
+    client, _, _ = fs_client
+    same_hash = "identical_sha256_hash"
+    client.index_remote_entry(
+        "remote-ow",
+        {
+            "file_path": "/data/a.md",
+            "device_id": "5",
+            "inode": 100,
+            "size_bytes": 30,
+            "mtime": 1700000001.0,
+            "atime": 1700000001.0,
+            "privacy_level": "standard",
+            "file_hash": same_hash,
+            "unchanged": False,
+            "text_content": "# Shared\nIdentical sentence alpha.\n",
+        },
+    )
+    mem_a = client.remember_on_page(
+        "/data/a.md",
+        page_number=1,
+        memory_content="Memory owned by A",
+        quoted_sentence="Identical sentence alpha.",
+        host_node="remote-ow",
+    )
+    row_b = client.index_remote_entry(
+        "remote-ow",
+        {
+            "file_path": "/data/b.md",
+            "device_id": "5",
+            "inode": 200,
+            "size_bytes": 30,
+            "mtime": 1700000002.0,
+            "atime": 1700000002.0,
+            "privacy_level": "standard",
+            "file_hash": same_hash,
+            "unchanged": False,
+            "text_content": "# Shared\nIdentical sentence alpha.\n",
+        },
+    )
+    b_id = row_b.id
+
+    # Move A over B with unchanged=True and text_content=None -> must tombstone B & transfer A!
+    moved = client.index_remote_entry(
+        "remote-ow",
+        {
+            "file_path": "/data/b.md",
+            "device_id": "5",
+            "inode": 100,
+            "size_bytes": 30,
+            "mtime": 1700000003.0,
+            "atime": 1700000003.0,
+            "privacy_level": "standard",
+            "file_hash": same_hash,
+            "unchanged": True,
+            "text_content": None,
+        },
+        seen_remote_paths={"/data/b.md"},
+        scanned_roots=["/data"],
+        resolved_roots={"/data": "/data"},
+    )
+    assert moved.id == mem_a.file_id
+    assert moved.inode == encode_inode_for_db(100)
+    page_view = client.read_page("/data/b.md", page_number=1, host_node="remote-ow")
+    assert [m.id for m in page_view.memories] == [mem_a.id]
+    db = client.SessionLocal()
+    try:
+        old_b = db.query(FSFile).filter(FSFile.id == b_id).first()
+        assert old_b.is_deleted is True
+        assert "#replaced:" in old_b.file_path
+    finally:
+        db.close()
+
+    # Overwrite by unindexed inode 300 with same hash and text_content=None -> update inode, keep text!
+    updated = client.index_remote_entry(
+        "remote-ow",
+        {
+            "file_path": "/data/b.md",
+            "device_id": "5",
+            "inode": 300,
+            "size_bytes": 30,
+            "mtime": 1700000004.0,
+            "atime": 1700000004.0,
+            "privacy_level": "standard",
+            "file_hash": same_hash,
+            "unchanged": True,
+            "text_content": None,
+        },
+        seen_remote_paths={"/data/b.md"},
+        scanned_roots=["/data"],
+        resolved_roots={"/data": "/data"},
+    )
+    assert decode_inode_from_db(updated.inode) == 300
+    pv2 = client.read_page("/data/b.md", page_number=1, host_node="remote-ow")
+    assert "Identical sentence alpha." in pv2.text
+    assert "[STANDARD]" not in pv2.text
+
+
+def test_r02_recycled_inode_does_not_resurrect_tombstone_or_unrelated_deleted(fs_client):
+    client, _, _ = fs_client
+    db = client.SessionLocal()
+    try:
+        # Tombstoned row with same inode & hash must NEVER be resurrected
+        tomb = FSFile(
+            host_node="remote-rec",
+            workspace="user_docs",
+            device_id="9",
+            inode=encode_inode_for_db(777),
+            file_path="/data/old.md#replaced:1:1700000000000",
+            parent_path="/data",
+            file_name="old.md",
+            extension=".md",
+            mime_type="text/markdown",
+            size_bytes=10,
+            mtime=1.0,
+            atime=1.0,
+            file_hash="hash_same",
+            total_pages=1,
+            privacy_level="standard",
+            is_deleted=True,
+        )
+        # Soft-deleted row with same inode & DIFFERENT hash must NOT be resurrected
+        deleted_other = FSFile(
+            host_node="remote-rec",
+            workspace="user_docs",
+            device_id="9",
+            inode=encode_inode_for_db(888),
+            file_path="/data/gone_other.md",
+            parent_path="/data",
+            file_name="gone_other.md",
+            extension=".md",
+            mime_type="text/markdown",
+            size_bytes=10,
+            mtime=1.0,
+            atime=1.0,
+            file_hash="hash_old_unrelated",
+            total_pages=1,
+            privacy_level="standard",
+            is_deleted=True,
+        )
+        # Soft-deleted row with same inode & SAME hash SHOULD be resurrected
+        deleted_same = FSFile(
+            host_node="remote-rec",
+            workspace="user_docs",
+            device_id="9",
+            inode=encode_inode_for_db(999),
+            file_path="/data/gone_same.md",
+            parent_path="/data",
+            file_name="gone_same.md",
+            extension=".md",
+            mime_type="text/markdown",
+            size_bytes=10,
+            mtime=1.0,
+            atime=1.0,
+            file_hash="hash_match",
+            total_pages=1,
+            privacy_level="standard",
+            is_deleted=True,
+        )
+        db.add_all([tomb, deleted_other, deleted_same])
+        db.commit()
+        tomb_id, other_id, same_id = tomb.id, deleted_other.id, deleted_same.id
+    finally:
+        db.close()
+
+    res_tomb = client.index_remote_entry(
+        "remote-rec",
+        {
+            "file_path": "/data/new_tomb.md",
+            "device_id": "9",
+            "inode": 777,
+            "size_bytes": 10,
+            "mtime": 2.0,
+            "atime": 2.0,
+            "privacy_level": "standard",
+            "file_hash": "hash_same",
+            "unchanged": False,
+            "text_content": "# New\nFresh.\n",
+        },
+    )
+    assert res_tomb.id != tomb_id
+
+    res_other = client.index_remote_entry(
+        "remote-rec",
+        {
+            "file_path": "/data/new_unrelated.md",
+            "device_id": "9",
+            "inode": 888,
+            "size_bytes": 10,
+            "mtime": 2.0,
+            "atime": 2.0,
+            "privacy_level": "standard",
+            "file_hash": "hash_completely_different",
+            "unchanged": False,
+            "text_content": "# Unrelated\nNew file.\n",
+        },
+    )
+    assert res_other.id != other_id
+
+    res_same = client.index_remote_entry(
+        "remote-rec",
+        {
+            "file_path": "/data/moved_same.md",
+            "device_id": "9",
+            "inode": 999,
+            "size_bytes": 10,
+            "mtime": 2.0,
+            "atime": 2.0,
+            "privacy_level": "standard",
+            "file_hash": "hash_match",
+            "unchanged": False,
+            "text_content": "# Same\nMoved file.\n",
+        },
+    )
+    assert res_same.id == same_id
+
+
+def test_r02_changed_pages_and_forced_rebuild_sync_pinned_memory_workspace(fs_client):
+    client, root, _ = fs_client
+    doc = root / "ws_sync.md"
+    doc.write_text("# One\nAlpha sentence one.\n# Two\nBeta sentence two.\n", encoding="utf-8")
+    client.index_file(str(doc), workspace="user_docs")
+    m1 = client.remember_on_page(
+        str(doc),
+        page_number=1,
+        memory_content="Fact one",
+        quoted_sentence="Alpha sentence one.",
+    )
+    m2 = client.remember_on_page(
+        str(doc),
+        page_number=2,
+        memory_content="Fact two",
+        quoted_sentence="Beta sentence two.",
+    )
+
+    # Modify page 1 (so page 1 changes while page 2 stays) and change workspace to system_config
+    doc.write_text("# One\nAlpha sentence one. Extra edit.\n# Two\nBeta sentence two.\n", encoding="utf-8")
+    client.index_file(str(doc), workspace="system_config")
+
+    # Also test drifted / clamped branch with workspace change
+    doc.write_text("# One\nTotally rewritten single page.\n", encoding="utf-8")
+    client.index_file(str(doc), workspace="repo_boundaries", force=True)
+
+    db = client.SessionLocal()
+    try:
+        mem_rows = db.query(PageMemory).filter(PageMemory.id.in_([m1.id, m2.id])).all()
+        assert len(mem_rows) == 2
+        assert all(m.workspace == "repo_boundaries" for m in mem_rows)
+        assert all(m.is_drifted is True for m in mem_rows)
+    finally:
+        db.close()
+
+
+def test_r02_status_and_format_public_status_redact_query_secrets(fs_client, monkeypatch, capsys):
+    client, _, db_file = fs_client
+    orig_url = client.config.db_url
+    try:
+        client.config.db_url = (
+            "postgresql://alice:TopPass@db.internal:5432/kruschfs"
+            "?password=QueryPass1&SSLPassword=SslSecret2&api_key=Key3&token=Tok4&secret=Sec5&passwd=Pw6&pwd=Pw7&sslmode=require"
+        )
+        st = client.status()
+        for leak in ("TopPass", "QueryPass1", "SslSecret2", "Key3", "Tok4", "Sec5", "Pw6", "Pw7"):
+            assert leak not in st["db_url"]
+        assert "sslmode=require" in st["db_url"]
+        assert "password=<redacted>" in st["db_url"]
+
+        monkeypatch.setattr(fs_mcp, "get_client", lambda: client)
+        mcp_out = json.loads(fs_mcp.krusch_fs_sync(action="status"))
+        assert "QueryPass1" not in mcp_out["index"]["db_url"]
+
+        with patch("krusch_fs.cli.KruschFSClient.from_env", return_value=client):
+            rc = fs_cli.main(["status"])
+        assert rc == 0
+        cli_out = json.loads(capsys.readouterr().out)
+        assert "QueryPass1" not in cli_out["db_url"]
+    finally:
+        client.config.db_url = orig_url
+
+    # CLI masks SQLite filesystem path too
+    with patch("krusch_fs.cli.KruschFSClient.from_env", return_value=client):
+        rc = fs_cli.main(["status"])
+    assert rc == 0
+    cli_sqlite = json.loads(capsys.readouterr().out)
+    assert cli_sqlite["db_url"] == "sqlite://<redacted-path>"
+    assert str(db_file) not in cli_sqlite["db_url"]
+
+
+def test_r02_upper_page_bounds_precheck_missing_and_grown_file(fs_client):
+    client, root, _ = fs_client
+    doc = root / "one_page.md"
+    doc.write_text("# Only\nSingle page content.\n", encoding="utf-8")
+    client.scan_path(str(doc))
+
+    # Unchanged file rejects out-of-range page BEFORE refresh
+    with patch.object(client, "index_file") as mock_idx:
+        with pytest.raises(PageNumberOutOfRangeError):
+            client.read_page(str(doc), page_number=2)
+        with pytest.raises(PageNumberOutOfRangeError):
+            client.read_page(str(doc), page_number=1, end_page=2)
+        with pytest.raises(PageNumberOutOfRangeError):
+            client.remember_on_page(str(doc), page_number=2, memory_content="m", quoted_sentence="q")
+        mock_idx.assert_not_called()
+
+    # File grown on disk DOES refresh so page 2 is readable
+    doc.write_text("# Only\nSingle page content.\n# Second\nNewly appended page two.\n", encoding="utf-8")
+    os.utime(doc, (time.time() + 5, time.time() + 5))
+    pv2 = client.read_page(str(doc), page_number=2)
+    assert "Newly appended page two." in pv2.text
+
+    # Missing file with out-of-range request must reject BEFORE soft-deleting
+    doc.unlink()
+    with pytest.raises(PageNumberOutOfRangeError):
+        client.read_page(str(doc), page_number=1, end_page=3)
+    with pytest.raises(PageNumberOutOfRangeError):
+        client.remember_on_page(str(doc), page_number=3, memory_content="m", quoted_sentence="q")
+    db = client.SessionLocal()
+    try:
+        row = db.query(FSFile).filter(FSFile.file_path == str(doc)).first()
+        assert row is not None and row.is_deleted is False
+    finally:
+        db.close()
+
+
+def test_r02_replacing_file_with_directory_soft_deletes_and_raises(fs_client):
+    client, root, _ = fs_client
+    target = root / "morph.md"
+    target.write_text("# Morph\nWill become a directory.\n", encoding="utf-8")
+    client.scan_path(str(target))
+    target.unlink()
+    target.mkdir()
+
+    with pytest.raises(FileNotFoundError):
+        client.read_page(str(target), page_number=1)
+
+    db = client.SessionLocal()
+    try:
+        row = db.query(FSFile).filter(FSFile.file_path == str(target)).first()
+        assert row is not None and row.is_deleted is True
+    finally:
+        db.close()
+
+
+def test_r02_read_through_resurrection_preserves_workspace_override(fs_client):
+    client, root, _ = fs_client
+    doc = root / "custom_ws.md"
+    doc.write_text("# Config\nCustom workspace override.\n", encoding="utf-8")
+    client.index_file(str(doc), workspace="system_config")
+    doc.unlink()
+    client.scan_path(str(root))
+
+    # Recreate file with same content -> read_page resurrects with stored workspace override
+    doc.write_text("# Config\nCustom workspace override.\n", encoding="utf-8")
+    pv = client.read_page(str(doc), page_number=1)
+    assert pv.workspace == "system_config"
+
+
+def test_r02_same_page_hash_refreshes_blocks_ocr_headers_and_bbox(fs_client):
+    client, root, _ = fs_client
+    f = root / "ocr_meta.md"
+    f.write_text("Exact quoted sentence.\n", encoding="utf-8")
+
+    p_v1 = PageData(
+        index=1,
+        pdf_page=1,
+        printed_page="i",
+        locator="Old Header",
+        structured_locator=StructuredLocator.from_raw(page=1, pdf_page=1, printed_page="i", header="Old Header"),
+        text="Exact quoted sentence.",
+        blocks=[ContentBlock(text="Exact quoted sentence.", bbox=[1.0, 2.0, 3.0, 4.0])],
+        char_count=22,
+        ocr_applied=False,
+        confidence=None,
+    )
+    res_v1 = ParserResult(
+        filename="ocr_meta.md",
+        mime="text/plain",
+        detected_mime="text/plain",
+        file_hash="h_ocr",
+        parser_name="test",
+        parser_version="1.0",
+        pages=[p_v1],
+    )
+    db = client.SessionLocal()
+    try:
+        fs_file = client._upsert_parsed_file_pages(
+            db=db,
+            node_name="remote-ocr",
+            abs_path=str(f),
+            device_id="1",
+            inode=4444,
+            size_bytes=22,
+            mtime=1.0,
+            atime=1.0,
+            file_hash="h_ocr",
+            privacy=PrivacyLevel.STANDARD,
+            target_ws="user_docs",
+            handoff_repo=None,
+            parsed_res=res_v1,
+            auto_slots=[],
+            existing_by_path=None,
+        )
+        fid = fs_file.id
+    finally:
+        db.close()
+
+    mem = client.remember_on_page(
+        str(f),
+        page_number=1,
+        memory_content="OCR quote",
+        quoted_sentence="Exact quoted sentence.",
+        host_node="remote-ocr",
+    )
+    assert mem.bbox == [1.0, 2.0, 3.0, 4.0]
+
+    # Same text (same page_hash) but updated blocks, OCR flags, header, locator, workspace
+    p_v2 = PageData(
+        index=1,
+        pdf_page=1,
+        printed_page="1",
+        locator="New Header",
+        structured_locator=StructuredLocator.from_raw(page=1, pdf_page=1, printed_page="1", header="New Header"),
+        text="Exact quoted sentence.",
+        blocks=[ContentBlock(text="Exact quoted sentence.", bbox=[9.0, 8.0, 7.0, 6.0])],
+        char_count=22,
+        ocr_applied=True,
+        confidence=0.94,
+    )
+    res_v2 = ParserResult(
+        filename="ocr_meta.md",
+        mime="text/plain",
+        detected_mime="text/plain",
+        file_hash="h_ocr",
+        parser_name="test",
+        parser_version="1.0",
+        pages=[p_v2],
+    )
+    db = client.SessionLocal()
+    try:
+        existing = db.query(FSFile).filter(FSFile.id == fid).first()
+        with patch.object(client, "_embed_batch") as mock_embed:
+            client._upsert_parsed_file_pages(
+                db=db,
+                node_name="remote-ocr",
+                abs_path=str(f),
+                device_id="1",
+                inode=4444,
+                size_bytes=22,
+                mtime=2.0,
+                atime=2.0,
+                file_hash="h_ocr",
+                privacy=PrivacyLevel.STANDARD,
+                target_ws="system_config",
+                handoff_repo=None,
+                parsed_res=res_v2,
+                auto_slots=[],
+                existing_by_path=existing,
+            )
+            mock_embed.assert_not_called()
+    finally:
+        db.close()
+
+    pv = client.read_page(str(f), page_number=1, host_node="remote-ocr")
+    assert pv.ocr_applied is True
+    assert pv.ocr_confidence == pytest.approx(0.94)
+    assert pv.blocks[0]["bbox"] == [9.0, 8.0, 7.0, 6.0]
+    assert pv.memories[0].bbox == [9.0, 8.0, 7.0, 6.0]
+    assert pv.memories[0].workspace == "system_config"
+
+    db = client.SessionLocal()
+    try:
+        c_row = db.query(FSChunk).filter(FSChunk.file_id == fid).first()
+        assert c_row.header == "New Header"
+        assert c_row.locator == "New Header"
+        assert "New Header" in c_row.citation
+    finally:
+        db.close()
+
+
+def test_r02_clamped_memory_clears_char_offsets_and_bbox(fs_client):
+    client, root, _ = fs_client
+    doc = root / "shrink.md"
+    doc.write_text("# P1\nKeep me.\n# P2\nUnique page two quote.\n", encoding="utf-8")
+    client.scan_path(str(doc))
+    mem = client.remember_on_page(
+        str(doc),
+        page_number=2,
+        memory_content="Page two fact",
+        quoted_sentence="Unique page two quote.",
+    )
+    assert mem.char_start is not None and mem.char_end is not None
+
+    doc.write_text("# P1\nCompletely different single page.\n", encoding="utf-8")
+    client.scan_path(str(doc))
+
+    db = client.SessionLocal()
+    try:
+        m_row = db.query(PageMemory).filter(PageMemory.id == mem.id).first()
+        assert m_row.page_number == 1
+        assert m_row.is_drifted is True
+        assert m_row.bbox is None
+        assert m_row.char_start is None
+        assert m_row.char_end is None
+    finally:
+        db.close()
+
+
+def test_r02_promoted_auto_memory_not_duplicated_on_reindex(fs_client):
+    client, root, _ = fs_client
+    f = root / "auto_dup.conf"
+    f.write_text("[Service]\nRestart=always\n", encoding="utf-8")
+    p1 = PageData(
+        index=1,
+        pdf_page=1,
+        printed_page="1",
+        locator="Service",
+        structured_locator=StructuredLocator.from_raw(page=1, pdf_page=1, printed_page="1", header="Service"),
+        text="[Service]\nRestart=always",
+        char_count=24,
+    )
+    res = ParserResult(
+        filename="auto_dup.conf",
+        mime="text/plain",
+        detected_mime="text/plain",
+        file_hash="h_auto",
+        parser_name="test",
+        parser_version="1.0",
+        pages=[p1],
+    )
+    slots = [
+        {
+            "page_number": 1,
+            "category": "config_rule",
+            "memory_key": "Restart",
+            "memory_content": "Restart is set to always",
+            "quoted_sentence": "Restart=always",
+            "locator": "Service",
+        }
+    ]
+    db = client.SessionLocal()
+    try:
+        fs_file = client._upsert_parsed_file_pages(
+            db=db,
+            node_name="krusch-test",
+            abs_path=str(f),
+            device_id="1",
+            inode=3333,
+            size_bytes=24,
+            mtime=1.0,
+            atime=1.0,
+            file_hash="h_auto",
+            privacy=PrivacyLevel.STANDARD,
+            target_ws="system_config",
+            handoff_repo=None,
+            parsed_res=res,
+            auto_slots=slots,
+            existing_by_path=None,
+        )
+        fid = fs_file.id
+    finally:
+        db.close()
+
+    # Promote auto-extracted memory to user-pinned
+    client.remember_on_page(
+        str(f),
+        page_number=1,
+        memory_content="Restart is set to always",
+        quoted_sentence="Restart=always",
+        category="config_rule",
+        memory_key="Restart",
+    )
+
+    # Force reindex with same auto_slots -> must NOT duplicate promoted memory
+    db = client.SessionLocal()
+    try:
+        existing = db.query(FSFile).filter(FSFile.id == fid).first()
+        client._upsert_parsed_file_pages(
+            db=db,
+            node_name="krusch-test",
+            abs_path=str(f),
+            device_id="1",
+            inode=3333,
+            size_bytes=24,
+            mtime=2.0,
+            atime=2.0,
+            file_hash="h_auto",
+            privacy=PrivacyLevel.STANDARD,
+            target_ws="system_config",
+            handoff_repo=None,
+            parsed_res=res,
+            auto_slots=slots,
+            existing_by_path=existing,
+            force=True,
+        )
+        mems = db.query(PageMemory).filter(PageMemory.file_id == fid).all()
+        assert len(mems) == 1
+        assert mems[0].auto_extracted is False
+    finally:
+        db.close()
+
+
+def test_r02_stemmed_fts5_multi_chunk_disambiguation_and_nonempty_snippet(fs_client, monkeypatch):
+    client, root, _ = fs_client
+    doc = root / "stem_chunks.md"
+    chunk0_text = " ".join(["preamble"] * 260)
+    chunk1_text = "Quarterly compliance audits verify every security control."
+    doc.write_text(f"# Report\n{chunk0_text}\n\n{chunk1_text}\n", encoding="utf-8")
+    client.scan_path(str(doc))
+
+    monkeypatch.setattr(client, "_embed", lambda *a, **kw: None)
+    hits = client.search("auditing", limit=3)
+    assert len(hits) >= 1
+    assert hits[0].snippet.strip() != ""
+    assert "audits" in hits[0].snippet.lower()
+
+
+def test_r02_locate_glob_respects_directory_boundaries(fs_client):
+    client, _, _ = fs_client
+    for fp in (
+        "/etc/a.conf",
+        "/etc/axc.conf",
+        "/etc/sub/b.conf",
+        "/etc/sub/deep/c.conf",
+        "/etc/a/c.conf",
+    ):
+        client.index_remote_entry(
+            "remote-glob",
+            {
+                "file_path": fp,
+                "device_id": "1",
+                "inode": abs(hash(fp)) % 100000 + 1,
+                "size_bytes": 12,
+                "mtime": 1700000000.0,
+                "atime": 1700000000.0,
+                "privacy_level": "standard",
+                "file_hash": f"h_{fp}",
+                "unchanged": False,
+                "text_content": "# conf\n",
+            },
+        )
+
+    top_only = {h.file_path for h in client.locate(pattern="/etc/*.conf", host_node="remote-glob")}
+    assert top_only == {"/etc/a.conf", "/etc/axc.conf"}
+
+    recursive = {h.file_path for h in client.locate(pattern="/etc/**/*.conf", host_node="remote-glob")}
+    assert recursive == {"/etc/a.conf", "/etc/axc.conf", "/etc/sub/b.conf", "/etc/sub/deep/c.conf", "/etc/a/c.conf"}
+
+    q_match = {h.file_path for h in client.locate(pattern="/etc/a?c.conf", host_node="remote-glob")}
+    assert q_match == {"/etc/axc.conf"}
+
+
+def test_r02_remote_known_privacy_placeholder_guard_incomplete_sync_and_root_norm(fs_client, monkeypatch):
+    client, _, _ = fs_client
+    client.index_remote_entry(
+        "remote-kp",
+        {
+            "file_path": "/srv/app/.env",
+            "device_id": "3",
+            "inode": 222,
+            "size_bytes": 40,
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "keys_only",
+            "file_hash": "h_env",
+            "unchanged": False,
+            "text_content": "API_KEY=[REDACTED]\n",
+        },
+    )
+
+    captured_calls = []
+
+    def fake_stream(ssh_target, roots, known_hashes, known_privacy=None):
+        captured_calls.append({"roots": roots, "known_hashes": known_hashes, "known_privacy": known_privacy})
+        return RemoteScanResult([], complete=False, errors=["permission denied on /srv/secret"])
+
+    monkeypatch.setattr("krusch_fs.client.stream_remote_node_entries", fake_stream)
+    client.scan_remote_node(
+        "remote-kp",
+        roots=["/srv//app/../app", "/srv/app", "~/notes", "~/notes/"],
+        ssh_target_override="10.0.0.5",
+    )
+    assert captured_calls[0]["roots"] == ["/srv/app", "~/notes"]
+    assert captured_calls[0]["known_privacy"] == {"/srv/app/.env": "keys_only"}
+
+    # force=True clears known_privacy
+    client.scan_remote_node("remote-kp", roots=["/srv/app"], ssh_target_override="10.0.0.5", force=True)
+    assert captured_calls[1]["known_privacy"] == {}
+
+    # privacy mismatch with text_content=None does NOT replace with [STANDARD] placeholder
+    client.index_remote_entry(
+        "remote-kp",
+        {
+            "file_path": "/srv/app/.env",
+            "device_id": "3",
+            "inode": 222,
+            "size_bytes": 40,
+            "mtime": 1700000005.0,
+            "atime": 1700000005.0,
+            "privacy_level": "standard",
+            "file_hash": "h_env_2",
+            "unchanged": False,
+            "text_content": None,
+        },
+    )
+    pv = client.read_page("/srv/app/.env", page_number=1, host_node="remote-kp")
+    assert "API_KEY=[REDACTED]" in pv.text
+    assert "[STANDARD]" not in pv.text
+
+    # sync_fleet surfaces incomplete scan errors as status="error"
+    monkeypatch.setattr(
+        "krusch_fs.client.load_fleet_nodes",
+        lambda: {"remote-kp": {"local": False, "role": "Worker", "ssh_targets": ["10.0.0.5"], "default_roots": ["/srv/app"]}},
+    )
+    monkeypatch.setattr("krusch_fs.client.probe_node_ssh", lambda *a, **kw: "10.0.0.5")
+    fleet_rep = client.sync_fleet(nodes=["remote-kp"])
+    assert fleet_rep.nodes[0].status == "error"
+    assert "permission denied" in (fleet_rep.nodes[0].error or "")
+
+
+def test_r02_mcp_sanitize_error_query_secrets_tokens_and_parenthesized_paths():
+    # URL query-string secrets
+    q_err = fs_mcp._sanitize_mcp_error_message(
+        "connect postgres://alice@host:5432/db?password=MyQPass&sslpassword=MySslPass&api_key=MyKey&token=MyTok"
+    )
+    for leak in ("MyQPass", "MySslPass", "MyKey", "MyTok"):
+        assert leak not in q_err
+    assert "password=<redacted>" in q_err
+
+    # Additional token prefixes from shield.py
+    for tok in (
+        "gho_1234567890abcdef123456",
+        "xoxp-123456-abcdef-789012",
+        "ASIA1234567890ABCDEF",
+    ):
+        cleaned = fs_mcp._sanitize_mcp_error_message(f"token leak {tok} here")
+        assert tok not in cleaned
+        assert "<redacted-secret>" in cleaned
+
+    # Pre-existing literal [REDACTED] preserved
+    lit = fs_mcp._sanitize_mcp_error_message("value=[REDACTED] key=gho_1234567890abcdef123456")
+    assert "[REDACTED]" in lit
+    assert "<redacted-secret>" in lit
+
+    # Embedded parentheses in paths fully redacted
+    p1 = fs_mcp._sanitize_mcp_error_message("cannot open '/home/alice/Tax (2025)/Private Report.pdf': denied")
+    assert "Tax" not in p1 and "Private Report" not in p1
+    assert "<redacted-path>" in p1
+
+    p2 = fs_mcp._sanitize_mcp_error_message("error (/home/alice/Tax (2025)/Private Report.pdf)")
+    assert "Tax" not in p2 and "Private Report" not in p2
+    assert p2 == "error (<redacted-path>)"
+
+
+def test_r02_cli_sqlalchemy_error_and_reject_node_all_on_singular_commands(capsys):
+    from sqlalchemy.exc import OperationalError
+
+    with patch(
+        "krusch_fs.cli.KruschFSClient.from_env",
+        side_effect=OperationalError("SELECT 1", {}, Exception("conn refused")),
+    ):
+        rc = fs_cli.main(["status"])
+    assert rc == 1
+    assert "conn refused" in capsys.readouterr().err
+
+    for cmd in (
+        ["scan", "/tmp", "--node", "all"],
+        ["tree", "/tmp/a.md", "--node", "ALL"],
+        ["page", "/tmp/a.md", "--node", "all"],
+        ["remember", "/tmp/a.md", "--page", "1", "--quote", "q", "--memory", "m", "--node", "All"],
+    ):
+        with pytest.raises(SystemExit):
+            fs_cli.main(cmd)
+
+    assert fs_cli._validate_node_or_all_arg("all") == "all"
+    with pytest.raises(argparse.ArgumentTypeError):
+        fs_cli._validate_single_node_arg("all")

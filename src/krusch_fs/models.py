@@ -81,7 +81,7 @@ class KruschFSConfig(BaseModel):
         )
     )
     host_node: str = Field(default_factory=_default_host_node)
-    embed_backend: str = Field(default_factory=_default_embed_backend)
+    embed_backend: str = Field(default_factory=_default_embed_backend, validate_default=True)
     ollama_url: str = Field(
         default_factory=lambda: (
             os.getenv("OLLAMA_URL", "").strip()

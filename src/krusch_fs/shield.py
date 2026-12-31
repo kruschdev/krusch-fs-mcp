@@ -245,6 +245,7 @@ SYSTEMD_DIRECTIVE_RE = re.compile(
 SYSTEMD_ENV_DIRECTIVE_RE = re.compile(r"^(\s*Environment\s*=\s*)(.+)$")
 _SYSTEMD_KEY_PREFIX_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
 _SYSTEMD_UNIT_EXTS = (".service", ".timer", ".socket", ".mount", ".target")
+_SYSTEMD_MASK_EXTS = _SYSTEMD_UNIT_EXTS + (".conf",)
 _PAGER_TEXT_EXTS = (".md", ".service", ".timer", ".socket", ".mount", ".target", ".conf", ".ini", ".toml", ".yaml", ".yml", ".log")
 
 PRIVACY_RESTRICTIVENESS = {
@@ -296,79 +297,130 @@ def _ends_with_unescaped_backslash(line: str) -> bool:
     return (count % 2) == 1
 
 
-def _redact_systemd_env_rhs(rhs: str) -> Tuple[str, bool]:
-    """Redact KEY=value entries on a systemd Environment= RHS, returning (redacted, found_key)."""
+def _redact_systemd_env_rhs(rhs: str, open_quote: Optional[str] = None) -> Tuple[str, bool, Optional[str]]:
+    """Redact KEY=value entries on a systemd Environment= RHS, tracking open quotes across continuations."""
+    cont_suffix = ""
+    scan_rhs = rhs
+    if _ends_with_unescaped_backslash(rhs):
+        scan_rhs = rhs[:-1]
+        cont_suffix = "\\"
     out: List[str] = []
     i = 0
-    n = len(rhs)
+    n = len(scan_rhs)
     found_key = False
+    if open_quote is not None:
+        found_key = True
+        j = 0
+        while j < n:
+            if open_quote == '"' and scan_rhs[j] == "\\":
+                j += 2
+                continue
+            if scan_rhs[j] == open_quote:
+                break
+            j += 1
+        if j < n and scan_rhs[j] == open_quote:
+            out.append(f"[REDACTED]{open_quote}")
+            open_quote = None
+            i = j + 1
+        else:
+            out.append("[REDACTED]")
+            return "".join(out) + cont_suffix, found_key, open_quote
     while i < n:
-        if rhs[i].isspace():
-            out.append(rhs[i])
+        if scan_rhs[i].isspace():
+            out.append(scan_rhs[i])
             i += 1
             continue
-        # Preserve trailing unescaped line-continuation backslash
-        if rhs[i] == "\\" and i == n - 1:
-            out.append("\\")
-            i += 1
-            continue
-        ch = rhs[i]
+        ch = scan_rhs[i]
         if ch in ('"', "'"):
             quote = ch
             j = i + 1
             while j < n:
-                if quote == '"' and rhs[j] == "\\":
+                if quote == '"' and scan_rhs[j] == "\\":
                     j += 2
                     continue
-                if rhs[j] == quote:
+                if scan_rhs[j] == quote:
                     break
                 j += 1
-            inner = rhs[i + 1 : j]
-            closed = j < n and rhs[j] == quote
+            inner = scan_rhs[i + 1 : j]
+            closed = j < n and scan_rhs[j] == quote
             km = _SYSTEMD_KEY_PREFIX_RE.match(inner)
             if km:
                 found_key = True
                 out.append(f"{quote}{km.group(1)}=[REDACTED]{quote if closed else ''}")
             else:
-                out.append(rhs[i : (j + 1 if closed else n)])
+                out.append(scan_rhs[i : (j + 1 if closed else n)])
+            if not closed:
+                open_quote = quote
             i = j + 1 if closed else n
         else:
             j = i
-            while j < n and not rhs[j].isspace():
-                if rhs[j] == "\\" and j == n - 1:
-                    break
+            while j < n and not scan_rhs[j].isspace():
+                if scan_rhs[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if scan_rhs[j] in ('"', "'"):
+                    quote = scan_rhs[j]
+                    j += 1
+                    closed = False
+                    while j < n:
+                        if quote == '"' and scan_rhs[j] == "\\":
+                            j += 2
+                            continue
+                        if scan_rhs[j] == quote:
+                            closed = True
+                            j += 1
+                            break
+                        j += 1
+                    if not closed:
+                        open_quote = quote
+                        break
+                    continue
                 j += 1
-            tok = rhs[i:j]
+            tok = scan_rhs[i:j]
             km = _SYSTEMD_KEY_PREFIX_RE.match(tok)
             if km:
                 found_key = True
-                out.append(f"{km.group(1)}=[REDACTED]")
+                suffix = open_quote if open_quote is not None else ""
+                out.append(f"{km.group(1)}={suffix}[REDACTED]")
             else:
                 out.append(tok)
             i = j
-    return "".join(out), found_key
+    return "".join(out) + cont_suffix, found_key, open_quote
+
+
+def _redact_systemd_env_line_with_state(line: str) -> Tuple[str, Optional[str]]:
+    m = SYSTEMD_ENV_DIRECTIVE_RE.match(line)
+    if not m:
+        return line, None
+    prefix, rhs = m.group(1), m.group(2)
+    redacted_rhs, _, next_quote = _redact_systemd_env_rhs(rhs)
+    return f"{prefix}{redacted_rhs}", next_quote
 
 
 def _redact_systemd_env_line(line: str) -> str:
-    m = SYSTEMD_ENV_DIRECTIVE_RE.match(line)
-    if not m:
-        return line
-    prefix, rhs = m.group(1), m.group(2)
-    redacted_rhs, _ = _redact_systemd_env_rhs(rhs)
-    return f"{prefix}{redacted_rhs}"
+    redacted, _ = _redact_systemd_env_line_with_state(line)
+    return redacted
 
 
-def _redact_systemd_env_continuation_line(line: str) -> str:
+def _redact_systemd_env_continuation_line_with_state(
+    line: str,
+    open_quote: Optional[str] = None,
+) -> Tuple[str, Optional[str]]:
     if not line.strip():
-        return line
+        return line, open_quote
     lead_len = len(line) - len(line.lstrip())
     lead = line[:lead_len]
     body = line[lead_len:]
     has_cont = _ends_with_unescaped_backslash(body)
-    redacted_body, found_key = _redact_systemd_env_rhs(body)
+    redacted_body, found_key, next_quote = _redact_systemd_env_rhs(body, open_quote=open_quote)
     if found_key:
-        return f"{lead}{redacted_body}"
-    return f"{lead}[REDACTED] \\" if has_cont else f"{lead}[REDACTED]"
+        return f"{lead}{redacted_body}", next_quote
+    return (f"{lead}[REDACTED] \\" if has_cont else f"{lead}[REDACTED]"), next_quote
+
+
+def _redact_systemd_env_continuation_line(line: str) -> str:
+    redacted, _ = _redact_systemd_env_continuation_line_with_state(line)
+    return redacted
 
 
 def _redact_env_comment_line(line: str) -> str:
@@ -465,6 +517,32 @@ def scan_for_secret_leak(text: str) -> Optional[str]:
         return "Inline URL password"
 
     return None
+
+
+def redact_secret_tokens(text: str) -> str:
+    """Redact high-confidence raw secret tokens and inline URL passwords in text."""
+    if not text or not isinstance(text, str):
+        return text
+
+    out = text
+    for pattern, _ in _SECRET_LEAK_PATTERNS:
+        out = pattern.sub(
+            lambda m: m.group(0) if "REDACTED" in m.group(0).upper() else "[REDACTED]",
+            out,
+        )
+
+    def _repl_url(m: re.Match) -> str:
+        user, pwd = m.group(1), m.group(2)
+        if (
+            "REDACTED" in pwd.upper()
+            or "***" in pwd
+            or "<" in pwd
+            or (pwd.startswith("${") and pwd.endswith("}"))
+        ):
+            return m.group(0)
+        return f"://{user}:[REDACTED]@"
+
+    return _INLINE_URL_SECRET_RE.sub(_repl_url, out)
 
 
 def compute_fast_file_hash(
@@ -691,17 +769,30 @@ def _segment_unpaged_text_into_pages(
     """
     raw_lines = (text or "").splitlines()
     env_cont_line_nums = set()
-    if filename.lower().endswith(_SYSTEMD_UNIT_EXTS) or "[Service]" in (text or ""):
+    if filename.lower().endswith(_SYSTEMD_MASK_EXTS) or "[Service]" in (text or ""):
         lines: List[str] = []
         in_env_cont = False
+        open_quote: Optional[str] = None
         for line_num, ln in enumerate(raw_lines, start=1):
-            if SYSTEMD_ENV_DIRECTIVE_RE.match(ln):
-                lines.append(_redact_systemd_env_line(ln))
+            if in_env_cont and ln.lstrip().startswith(("#", ";")):
+                env_cont_line_nums.add(line_num)
+                lines.append(ln)
+                continue
+            if not in_env_cont and SYSTEMD_ENV_DIRECTIVE_RE.match(ln):
+                red_ln, open_quote = _redact_systemd_env_line_with_state(ln)
+                lines.append(red_ln)
                 in_env_cont = _ends_with_unescaped_backslash(ln)
+                if not in_env_cont:
+                    open_quote = None
             elif in_env_cont:
                 env_cont_line_nums.add(line_num)
-                lines.append(_redact_systemd_env_continuation_line(ln))
+                red_ln, open_quote = _redact_systemd_env_continuation_line_with_state(
+                    ln, open_quote=open_quote
+                )
+                lines.append(red_ln)
                 in_env_cont = _ends_with_unescaped_backslash(ln)
+                if not in_env_cont:
+                    open_quote = None
             else:
                 lines.append(ln)
     else:

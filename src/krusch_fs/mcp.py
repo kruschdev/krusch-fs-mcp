@@ -43,7 +43,13 @@ except ImportError:
     def ToolAnnotations(**kwargs):  # type: ignore
         return kwargs
 
-from .client import KruschFSClient, compute_unattested_query_terms
+from .client import (
+    KruschFSClient,
+    _redact_url_query_secrets,
+    compute_unattested_query_terms,
+    format_public_status,
+)
+from .shield import redact_secret_tokens
 
 _mcp_lock = threading.Lock()
 _mcp_instance = None
@@ -124,6 +130,7 @@ def _sanitize_mcp_error_message(err: Union[Exception, str]) -> str:
         "://<redacted>@",
         sanitized,
     )
+    sanitized = _redact_url_query_secrets(sanitized)
     sanitized = re.sub(
         r"\b(?:"
         r"sk-ant-[A-Za-z0-9_-]{8,}"
@@ -132,17 +139,23 @@ def _sanitize_mcp_error_message(err: Union[Exception, str]) -> str:
         r"|rk_live_[A-Za-z0-9_-]{8,}"
         r"|sk-[A-Za-z0-9_-]{12,}"
         r"|xai-[A-Za-z0-9_-]{8,}"
-        r"|ghp_[A-Za-z0-9]{16,}"
+        r"|gh[pousr]_[A-Za-z0-9_]{16,}"
         r"|github_pat_[A-Za-z0-9_]{16,}"
         r"|AIza[0-9A-Za-z_-]{20,}"
-        r"|AKIA[0-9A-Z]{16}"
-        r"|xoxb-[A-Za-z0-9-]+"
+        r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+        r"|xox[baprs]-[A-Za-z0-9-]+"
         r")",
         "<redacted-secret>",
         sanitized,
     )
+    sentinel = "__KRUSCH_FS_LITERAL_REDACTED__"
+    while sentinel in sanitized:
+        sentinel += "_"
+    protected = sanitized.replace("[REDACTED]", sentinel)
+    shield_redacted = redact_secret_tokens(protected)
+    sanitized = shield_redacted.replace("[REDACTED]", "<redacted-secret>").replace(sentinel, "[REDACTED]")
     sanitized = re.sub(
-        r"/(?:home|mnt|var|tmp|etc|root|opt|srv|usr|run|Users)/[^\n\r'\")]+?(?=(?::\s|['\"\)\n\r]|$))",
+        r"/(?:home|mnt|var|tmp|etc|root|opt|srv|usr|run|Users)/(?:[^\n\r'\"()]|\([^()\n\r'\"]*\))+?(?=(?::\s|['\"\)\n\r]|$))",
         "<redacted-path>",
         sanitized,
     )
@@ -406,10 +419,7 @@ def krusch_fs_sync(
         if scan_targets and act == "status":
             act = "scan"
         if act == "status":
-            idx = get_client().status()
-            raw_db_url = idx.get("db_url")
-            if isinstance(raw_db_url, str) and raw_db_url.lower().startswith("sqlite"):
-                idx["db_url"] = "sqlite://<redacted-path>"
+            idx = format_public_status(get_client().status())
             return json.dumps({"status": "success", "index": idx}, indent=2)
         if act == "sync_fleet":
             nodes_list: Optional[List[str]] = None

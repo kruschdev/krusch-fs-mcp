@@ -251,6 +251,7 @@ def calibrate_query_similarity(
     query_vec: Optional[Sequence[float]] = None,
 ) -> float:
     """Piecewise concave isotropic cosine calibration for contrastive neural embeddings."""
+    norm_backend = _validate_embed_backend(backend)
     try:
         raw = float(raw_cosine)
     except (TypeError, ValueError):
@@ -259,7 +260,7 @@ def calibrate_query_similarity(
         return 0.0
     if raw >= 1.0:
         return 1.0
-    if _validate_embed_backend(backend) != "ollama":
+    if norm_backend != "ollama":
         return raw
 
     if query_vec is not None and len(query_vec) > 0:
@@ -422,10 +423,11 @@ def embed_batch(
     Batch-embed texts preserving exact order and length.
     In `ollama` mode, empty/failed items return `None` without poisoning with hash vectors.
     """
+    norm_backend = _validate_embed_backend(backend)
     if not texts:
         return []
 
-    if _validate_embed_backend(backend) != "ollama":
+    if norm_backend != "ollama":
         return [
             _deterministic_token_vector(t if (t or "").strip() else "", dim=dim)
             for t in texts

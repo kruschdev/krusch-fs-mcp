@@ -69,13 +69,17 @@ def _is_valid_remote_entry(obj: Any) -> bool:
         return False
     if isinstance(sz, bool) or not isinstance(sz, int) or sz < 0:
         return False
-    if isinstance(ino, bool) or not isinstance(ino, int) or ino < 0:
+    if isinstance(ino, bool) or not isinstance(ino, int) or not (0 <= ino < (1 << 64)):
         return False
     for ts_key in ("mtime", "atime"):
         if ts_key in obj and obj[ts_key] is not None:
             ts_val = obj[ts_key]
             if isinstance(ts_val, bool) or not isinstance(ts_val, (int, float)) or not math.isfinite(ts_val):
                 return False
+    if "text_content" in obj and obj["text_content"] is not None and not isinstance(obj["text_content"], str):
+        return False
+    if "unchanged" in obj and not isinstance(obj["unchanged"], bool):
+        return False
     return True
 
 
@@ -153,7 +157,12 @@ def _dedupe_normalized_roots(roots: List[str]) -> List[str]:
         cleaned = raw.strip()
         if not cleaned:
             continue
-        norm = posixpath.normpath(cleaned) if cleaned.startswith(("~", "/")) else cleaned
+        if cleaned.startswith("~"):
+            norm = cleaned.rstrip("/") or "~"
+        elif cleaned.startswith("/"):
+            norm = posixpath.normpath(cleaned)
+        else:
+            norm = cleaned
         if norm not in seen:
             seen.add(norm)
             out.append(norm)
@@ -199,6 +208,9 @@ logging.basicConfig(
 payload = json.loads(__PAYLOAD_JSON_STR__)
 roots = payload.get("roots", [])
 known_hashes = payload.get("known_hashes", {})
+known_privacy = payload.get("known_privacy")
+if not isinstance(known_privacy, dict):
+    known_privacy = None
 max_depth = int(payload.get("max_depth", 3))
 max_files = int(payload.get("max_files", 400))
 max_parse_bytes = int(payload.get("max_parse_bytes", 50 * 1024 * 1024))
@@ -224,17 +236,17 @@ _SYSTEMD_MASK_EXTS = (".service", ".timer", ".socket", ".mount", ".target", ".co
 ENV_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 _COMMENTED_ENV_RE = re.compile(r"^\s*#\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=")
 _COMMENT_SECRET_RES = [
-    re.compile(r"PRIVATE KEY"),
-    re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]+"),
-    re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}"),
-    re.compile(r"(?<![A-Za-z0-9_-])xai-[A-Za-z0-9_-]{8,}"),
-    re.compile(r"(?<![A-Za-z0-9_-])(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+"),
-    re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]+"),
-    re.compile(r"(?<![A-Za-z0-9_-])(?:AKIA|ASIA)[0-9A-Z]+"),
-    re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]+"),
-    re.compile(r"(?<![A-Za-z0-9_-])(?:rk|sk)_live_[A-Za-z0-9_-]+"),
-    re.compile(r"://[^/\s:@]+:[^@\s]+@"),
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PRIVATE |[A-Z0-9]+ )?PRIVATE KEY-----"),
+    re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])xai-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])(?:sk|rk)_live_[A-Za-z0-9_-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,})"),
+    re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])"),
+    re.compile(r"(?<![A-Za-z0-9_-])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"),
 ]
+_INLINE_URL_SECRET_RE = re.compile(r"://([^/\s:@]+):([^/\s:@]{6,})@")
 _SYSTEMD_ENV_DIR_RE = re.compile(r"^(\s*Environment\s*=\s*)(.+)$")
 _SYSTEMD_KEY_PREFIX_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
 PRIV_RANK = {"standard": 0, "metadata_only": 1, "keys_only": 2, "vault_locked": 3}
@@ -271,9 +283,19 @@ def _detect_unclosed_quote_delim(raw_val):
 
 def _has_comment_secret(line):
     for pat in _COMMENT_SECRET_RES:
-        m = pat.search(line)
-        if m and "REDACTED" not in m.group(0).upper():
-            return True
+        for m in pat.finditer(line):
+            if "REDACTED" not in m.group(0).upper():
+                return True
+    for um in _INLINE_URL_SECRET_RE.finditer(line):
+        pwd = um.group(2)
+        if (
+            "REDACTED" in pwd.upper()
+            or "***" in pwd
+            or "<" in pwd
+            or (pwd.startswith("${") and pwd.endswith("}"))
+        ):
+            continue
+        return True
     return False
 
 def _ends_with_unescaped_backslash(line):
@@ -285,67 +307,113 @@ def _ends_with_unescaped_backslash(line):
         i -= 1
     return (count % 2) == 1
 
-def _redact_systemd_env_rhs(rhs):
+def _redact_systemd_env_rhs(rhs, open_quote=None):
+    cont_suffix = ""
+    scan_rhs = rhs
+    if _ends_with_unescaped_backslash(rhs):
+        scan_rhs = rhs[:-1]
+        cont_suffix = "\\"
     out = []
     i = 0
-    n = len(rhs)
+    n = len(scan_rhs)
     found_key = False
+    bs = chr(92)
+    if open_quote is not None:
+        found_key = True
+        j = 0
+        while j < n:
+            if open_quote == '"' and scan_rhs[j] == bs:
+                j += 2
+                continue
+            if scan_rhs[j] == open_quote:
+                break
+            j += 1
+        if j < n and scan_rhs[j] == open_quote:
+            out.append(f"[REDACTED]{open_quote}")
+            open_quote = None
+            i = j + 1
+        else:
+            out.append("[REDACTED]")
+            return "".join(out) + cont_suffix, found_key, open_quote
     while i < n:
-        if rhs[i].isspace():
-            out.append(rhs[i])
+        if scan_rhs[i].isspace():
+            out.append(scan_rhs[i])
             i += 1
             continue
-        if rhs[i] == "\\" and i == n - 1:
-            out.append("\\")
-            i += 1
-            continue
-        ch = rhs[i]
+        ch = scan_rhs[i]
         if ch in ('"', "'"):
             quote = ch
             j = i + 1
             while j < n:
-                if quote == '"' and rhs[j] == "\\":
+                if quote == '"' and scan_rhs[j] == bs:
                     j += 2
                     continue
-                if rhs[j] == quote:
+                if scan_rhs[j] == quote:
                     break
                 j += 1
-            inner = rhs[i + 1 : j]
-            closed = j < n and rhs[j] == quote
+            inner = scan_rhs[i + 1 : j]
+            closed = j < n and scan_rhs[j] == quote
             km = _SYSTEMD_KEY_PREFIX_RE.match(inner)
             if km:
                 found_key = True
                 out.append(f"{quote}{km.group(1)}=[REDACTED]{quote if closed else ''}")
             else:
-                out.append(rhs[i : (j + 1 if closed else n)])
+                out.append(scan_rhs[i : (j + 1 if closed else n)])
+            if not closed:
+                open_quote = quote
             i = j + 1 if closed else n
         else:
             j = i
-            while j < n and not rhs[j].isspace():
-                if rhs[j] == "\\" and j == n - 1:
-                    break
+            while j < n and not scan_rhs[j].isspace():
+                if scan_rhs[j] == bs and j + 1 < n:
+                    j += 2
+                    continue
+                if scan_rhs[j] in ('"', "'"):
+                    quote = scan_rhs[j]
+                    j += 1
+                    closed = False
+                    while j < n:
+                        if quote == '"' and scan_rhs[j] == bs:
+                            j += 2
+                            continue
+                        if scan_rhs[j] == quote:
+                            closed = True
+                            j += 1
+                            break
+                        j += 1
+                    if not closed:
+                        open_quote = quote
+                        break
+                    continue
                 j += 1
-            tok = rhs[i:j]
+            tok = scan_rhs[i:j]
             km = _SYSTEMD_KEY_PREFIX_RE.match(tok)
             if km:
                 found_key = True
-                out.append(f"{km.group(1)}=[REDACTED]")
+                suffix = open_quote if open_quote is not None else ""
+                out.append(f"{km.group(1)}={suffix}[REDACTED]")
             else:
                 out.append(tok)
             i = j
-    return "".join(out), found_key
+    return "".join(out) + cont_suffix, found_key, open_quote
 
 def _redact_systemd_text(text):
     if not text:
         return text
     out_lines = []
     in_env_cont = False
+    open_quote = None
     for ln in text.splitlines():
-        m = _SYSTEMD_ENV_DIR_RE.match(ln)
+        if in_env_cont and ln.lstrip().startswith(("#", ";")):
+            out_lines.append(ln)
+            continue
+        m = _SYSTEMD_ENV_DIR_RE.match(ln) if not in_env_cont else None
         if m:
-            red_rhs, _ = _redact_systemd_env_rhs(m.group(2))
+            red_rhs, _, open_quote = _redact_systemd_env_rhs(m.group(2))
             out_lines.append(f"{m.group(1)}{red_rhs}")
             in_env_cont = _ends_with_unescaped_backslash(ln)
+            if not in_env_cont:
+                open_quote = None
         elif in_env_cont:
             if not ln.strip():
                 out_lines.append(ln)
@@ -354,12 +422,14 @@ def _redact_systemd_text(text):
                 lead = ln[:lead_len]
                 body = ln[lead_len:]
                 has_cont = _ends_with_unescaped_backslash(body)
-                red_body, found_key = _redact_systemd_env_rhs(body)
+                red_body, found_key, open_quote = _redact_systemd_env_rhs(body, open_quote=open_quote)
                 if found_key:
                     out_lines.append(f"{lead}{red_body}")
                 else:
                     out_lines.append(f"{lead}[REDACTED] \\" if has_cont else f"{lead}[REDACTED]")
             in_env_cont = _ends_with_unescaped_backslash(ln)
+            if not in_env_cont:
+                open_quote = None
         else:
             out_lines.append(ln)
     return "\n".join(out_lines)
@@ -389,7 +459,7 @@ def _find_enclosing_git_root(dir_path):
 def fast_hash(fpath, size_b, privacy, st_ino, st_mtime):
     if privacy == "vault_locked":
         return f"vault_locked:{st_ino}:{size_b}:{int(st_mtime)}"
-    full_limit = max_parse_bytes if privacy in ("standard", "keys_only") else 20 * 1024 * 1024
+    full_limit = max_parse_bytes
     h = hashlib.sha256()
     if size_b <= full_limit:
         with open(fpath, "rb") as f:
@@ -436,13 +506,103 @@ def _read_standard_text(fpath):
         t_content = _redact_systemd_text(t_content)
     return t_content
 
+def _is_unchanged(fpath, fhash, priv):
+    if known_hashes.get(fpath) != fhash:
+        return False
+    if known_privacy is not None and known_privacy.get(fpath) != priv:
+        return False
+    return True
+
+def _repo_has_eligible_handoff(repo_dir, errors_list):
+    repo_key = os.path.realpath(repo_dir)
+    if repo_key in emitted_repos:
+        return False
+    for doc in ("README.md", "AGENTS.md"):
+        cand = os.path.join(repo_dir, doc)
+        if not os.path.exists(cand) or os.path.islink(cand):
+            continue
+        real_cand = os.path.realpath(cand)
+        if should_ignore_path(cand) or should_ignore_path(real_cand):
+            continue
+        try:
+            st = os.stat(cand)
+            if stat.S_ISREG(st.st_mode):
+                return True
+        except OSError as exc:
+            errors_list.append(f"handoff_probe:{cand}:{exc}")
+    env_dirs = [repo_dir]
+    proj_sub = os.path.join(repo_dir, "projects")
+    if os.path.isdir(proj_sub) and not os.path.islink(proj_sub):
+        try:
+            for sub in sorted(os.listdir(proj_sub)):
+                sp = os.path.join(proj_sub, sub)
+                if os.path.isdir(sp) and not os.path.islink(sp):
+                    env_dirs.append(sp)
+        except OSError as exc:
+            errors_list.append(f"env_probe_list:{proj_sub}:{exc}")
+    for ed in env_dirs:
+        try:
+            for fn in sorted(os.listdir(ed)):
+                low = fn.lower()
+                if low == ".env" or low.startswith(".env.") or low.endswith(".env"):
+                    ep = os.path.join(ed, fn)
+                    if not os.path.exists(ep) or os.path.islink(ep):
+                        continue
+                    real_ep = os.path.realpath(ep)
+                    if should_ignore_path(ep) or should_ignore_path(real_ep):
+                        continue
+                    try:
+                        st = os.stat(ep)
+                        if stat.S_ISREG(st.st_mode):
+                            return True
+                    except OSError as exc:
+                        errors_list.append(f"env_probe:{ep}:{exc}")
+        except OSError as exc:
+            errors_list.append(f"env_probe_scan:{ed}:{exc}")
+    return False
+
+def _has_eligible_file_beneath(start_dirs, errors_list):
+    def _on_probe_err(exc):
+        errors_list.append(f"walk:{getattr(exc, 'filename', '')}:{exc}")
+
+    for sd in start_dirs:
+        for wdir, wdirs, wfiles in os.walk(sd, topdown=True, onerror=_on_probe_err):
+            if os.path.exists(os.path.join(wdir, ".git")):
+                if _repo_has_eligible_handoff(wdir, errors_list):
+                    return True
+                wdirs[:] = []
+                continue
+            wdirs[:] = [
+                d for d in sorted(wdirs)
+                if d not in IGNORED_DIRS
+                and not d.startswith(".Trash")
+                and not os.path.islink(os.path.join(wdir, d))
+                and not should_ignore_path(os.path.join(wdir, d))
+                and not should_ignore_path(os.path.realpath(os.path.join(wdir, d)))
+            ]
+            for wfn in wfiles:
+                wfpath = os.path.join(wdir, wfn)
+                if os.path.islink(wfpath):
+                    continue
+                abs_wfp = os.path.abspath(wfpath)
+                real_wfp = os.path.realpath(abs_wfp)
+                if should_ignore_path(abs_wfp) or should_ignore_path(real_wfp):
+                    continue
+                try:
+                    if stat.S_ISREG(os.lstat(abs_wfp).st_mode):
+                        return True
+                except OSError as exc:
+                    errors_list.append(f"file_probe:{abs_wfp}:{exc}")
+    return False
+
 def _emit_git_handoff(repo_dir, errors_list):
     global emitted, truncated
+    repo_key = os.path.realpath(repo_dir)
+    if repo_key in emitted_repos:
+        return
+    emitted_repos.add(repo_key)
     repo_name = os.path.basename(repo_dir)
     for doc in ("README.md", "AGENTS.md"):
-        if emitted >= max_files:
-            truncated = True
-            return
         cand = os.path.join(repo_dir, doc)
         if not os.path.exists(cand) or os.path.islink(cand):
             continue
@@ -453,12 +613,15 @@ def _emit_git_handoff(repo_dir, errors_list):
             st = os.stat(cand)
             if not stat.S_ISREG(st.st_mode):
                 continue
+            if emitted >= max_files:
+                truncated = True
+                return
             priv = most_restrictive_privacy(
                 classify_privacy(cand, st.st_size),
                 classify_privacy(real_cand, st.st_size),
             )
             fhash = fast_hash(cand, st.st_size, priv, st.st_ino, st.st_mtime)
-            unchanged = (known_hashes.get(cand) == fhash)
+            unchanged = _is_unchanged(cand, fhash, priv)
             t_content = None
             if not unchanged:
                 if priv == "keys_only":
@@ -494,14 +657,8 @@ def _emit_git_handoff(repo_dir, errors_list):
             errors_list.append(f"env_dir_list:{proj_sub}:{exc}")
             _probe_log.debug("Skipping project env-dir scan under %s: %s", proj_sub, exc)
     for ed in env_dirs:
-        if emitted >= max_files:
-            truncated = True
-            return
         try:
             for fn in sorted(os.listdir(ed)):
-                if emitted >= max_files:
-                    truncated = True
-                    return
                 low = fn.lower()
                 if low == ".env" or low.startswith(".env.") or low.endswith(".env"):
                     ep = os.path.join(ed, fn)
@@ -514,12 +671,15 @@ def _emit_git_handoff(repo_dir, errors_list):
                         st = os.stat(ep)
                         if not stat.S_ISREG(st.st_mode):
                             continue
+                        if emitted >= max_files:
+                            truncated = True
+                            return
                         priv = most_restrictive_privacy(
                             classify_privacy(ep, st.st_size),
                             classify_privacy(real_ep, st.st_size),
                         )
                         fhash = fast_hash(ep, st.st_size, priv, st.st_ino, st.st_mtime)
-                        unchanged = (known_hashes.get(ep) == fhash)
+                        unchanged = _is_unchanged(ep, fhash, priv)
                         t_content = None
                         if not unchanged and priv == "keys_only":
                             t_content = redact_env(ep)
@@ -548,27 +708,34 @@ emitted = 0
 truncated = False
 errors = []
 resolved_roots = {}
+seen_abs_roots = set()
+emitted_repos = set()
 
 for raw_r in roots:
+    if truncated:
+        break
     r = os.path.expanduser(raw_r)
     abs_r = os.path.abspath(r)
     resolved_roots[raw_r] = abs_r
-    if emitted >= max_files:
-        truncated = True
-        break
-    if os.path.islink(r):
+    if abs_r in seen_abs_roots:
         continue
-    if not os.path.exists(r):
-        continue
-    real_r = os.path.realpath(abs_r)
-    if os.path.islink(abs_r) or should_ignore_path(abs_r) or should_ignore_path(real_r):
-        continue
+    seen_abs_roots.add(abs_r)
     try:
         root_st = os.lstat(abs_r)
+    except FileNotFoundError:
+        continue
     except OSError as exc:
         errors.append(f"root_stat:{abs_r}:{exc}")
         continue
+    if stat.S_ISLNK(root_st.st_mode):
+        continue
+    real_r = os.path.realpath(abs_r)
+    if should_ignore_path(abs_r) or should_ignore_path(real_r):
+        continue
     if stat.S_ISREG(root_st.st_mode):
+        if emitted >= max_files:
+            truncated = True
+            break
         try:
             st = root_st
             priv = most_restrictive_privacy(
@@ -576,7 +743,7 @@ for raw_r in roots:
                 classify_privacy(real_r, st.st_size),
             )
             fhash = fast_hash(abs_r, st.st_size, priv, st.st_ino, st.st_mtime)
-            unchanged = (known_hashes.get(abs_r) == fhash)
+            unchanged = _is_unchanged(abs_r, fhash, priv)
             text_content = None
             if not unchanged:
                 if priv == "keys_only":
@@ -613,8 +780,7 @@ for raw_r in roots:
         errors.append(f"walk:{getattr(exc, 'filename', '')}:{exc}")
 
     for cur_dir, dirnames, filenames in os.walk(abs_r, topdown=True, onerror=_on_walk_error):
-        if emitted >= max_files:
-            truncated = True
+        if truncated:
             break
         cur_depth = cur_dir.rstrip("/").count("/") - base_depth
         if os.path.exists(os.path.join(cur_dir, ".git")):
@@ -622,24 +788,24 @@ for raw_r in roots:
             dirnames[:] = []
             continue
 
+        eligible_dirs = [
+            d for d in sorted(dirnames)
+            if d not in IGNORED_DIRS
+            and not d.startswith(".Trash")
+            and not os.path.islink(os.path.join(cur_dir, d))
+            and not should_ignore_path(os.path.join(cur_dir, d))
+            and not should_ignore_path(os.path.realpath(os.path.join(cur_dir, d)))
+        ]
         if cur_depth >= max_depth:
-            if dirnames:
+            if eligible_dirs and _has_eligible_file_beneath(
+                [os.path.join(cur_dir, d) for d in eligible_dirs], errors
+            ):
                 truncated = True
             dirnames[:] = []
         else:
-            dirnames[:] = [
-                d for d in sorted(dirnames)
-                if d not in IGNORED_DIRS
-                and not d.startswith(".Trash")
-                and not os.path.islink(os.path.join(cur_dir, d))
-                and not should_ignore_path(os.path.join(cur_dir, d))
-                and not should_ignore_path(os.path.realpath(os.path.join(cur_dir, d)))
-            ]
+            dirnames[:] = eligible_dirs
 
         for fname in sorted(filenames):
-            if emitted >= max_files:
-                truncated = True
-                break
             fpath = os.path.join(cur_dir, fname)
             if os.path.islink(fpath):
                 continue
@@ -651,12 +817,15 @@ for raw_r in roots:
                 st = os.lstat(abs_fpath)
                 if not stat.S_ISREG(st.st_mode):
                     continue
+                if emitted >= max_files:
+                    truncated = True
+                    break
                 priv = most_restrictive_privacy(
                     classify_privacy(abs_fpath, st.st_size),
                     classify_privacy(real_fpath, st.st_size),
                 )
                 fhash = fast_hash(abs_fpath, st.st_size, priv, st.st_ino, st.st_mtime)
-                unchanged = (known_hashes.get(abs_fpath) == fhash)
+                unchanged = _is_unchanged(abs_fpath, fhash, priv)
                 t_content = None
                 if not unchanged:
                     if priv == "keys_only":
@@ -775,7 +944,7 @@ def probe_node_ssh(node_name: str, timeout_sec: float = 2.0, fleet_map: Optional
     node_cfg = nodes.get(node_name)
     if not node_cfg or node_cfg.get("local"):
         return None
-    deadline = time.monotonic() + max(0.2, float(timeout_sec))
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
     for target in node_cfg.get("ssh_targets", []):
         if not target or not isinstance(target, str):
             continue
@@ -785,8 +954,7 @@ def probe_node_ssh(node_name: str, timeout_sec: float = 2.0, fleet_map: Optional
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        per_target_timeout = max(0.2, remaining)
-        connect_timeout = max(1, int(math.ceil(per_target_timeout)))
+        connect_timeout = max(1, int(math.ceil(remaining)))
         try:
             res = subprocess.run(
                 [
@@ -799,7 +967,7 @@ def probe_node_ssh(node_name: str, timeout_sec: float = 2.0, fleet_map: Optional
                     "true",
                 ],
                 capture_output=True,
-                timeout=per_target_timeout,
+                timeout=remaining,
             )
             if res.returncode == 0:
                 return clean_target
@@ -817,18 +985,21 @@ def stream_remote_node_entries(
     max_depth: int = 3,
     max_files: int = 400,
     timeout_sec: int = 25,
+    known_privacy: Optional[Dict[str, str]] = None,
 ) -> RemoteScanResult:
     """Execute the zero-dependency scanner over SSH stdin (`python3 -`) and return streamed file entries."""
     if not ssh_target or not isinstance(ssh_target, str) or ssh_target.strip().startswith("-"):
         raise ValueError(f"Invalid ssh_target: {ssh_target!r}")
     clean_target = ssh_target.strip()
-    payload_obj = {
+    payload_obj: Dict[str, Any] = {
         "roots": roots,
         "known_hashes": known_hashes,
         "max_depth": max_depth,
         "max_files": max_files,
         "emit_meta": True,
     }
+    if known_privacy is not None:
+        payload_obj["known_privacy"] = known_privacy
     payload_json_literal = json.dumps(json.dumps(payload_obj))
     script_code = REMOTE_SCANNER_SCRIPT_TEMPLATE.replace("__PAYLOAD_JSON_STR__", payload_json_literal)
     res = subprocess.run(
@@ -870,14 +1041,28 @@ def stream_remote_node_entries(
             continue
         if isinstance(obj, dict) and obj.get("__krusch_fs_meta__") is True:
             meta_seen = True
-            truncated = bool(obj.get("truncated", False))
+            raw_truncated = obj.get("truncated")
+            raw_complete = obj.get("complete")
+            if isinstance(raw_truncated, bool):
+                truncated = raw_truncated
+            else:
+                errors.append(f"invalid_meta_truncated:{raw_truncated!r}")
+                truncated = False
+            if isinstance(raw_complete, bool):
+                complete = raw_complete
+            else:
+                errors.append(f"invalid_meta_complete:{raw_complete!r}")
+                complete = False
             meta_errors = obj.get("errors")
             if isinstance(meta_errors, list):
                 errors.extend(str(e) for e in meta_errors)
+            elif meta_errors is not None:
+                errors.append(f"invalid_meta_errors:{type(meta_errors).__name__}")
             meta_roots = obj.get("resolved_roots")
             if isinstance(meta_roots, dict):
                 resolved_roots.update({str(k): str(v) for k, v in meta_roots.items()})
-            complete = bool(obj.get("complete", False))
+            elif meta_roots is not None:
+                errors.append(f"invalid_meta_resolved_roots:{type(meta_roots).__name__}")
             continue
         if not _is_valid_remote_entry(obj):
             errors.append(f"invalid_entry:{line_s[:120]}")

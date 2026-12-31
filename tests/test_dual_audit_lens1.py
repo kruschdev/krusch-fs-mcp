@@ -572,6 +572,8 @@ def test_store_blob_isolation_inode_text_cols_staticpool_fts5_and_unicode(tmp_pa
             res.fetchall.return_value = [("section_header", "character varying(512)"), ("locator", "text")]
         elif "to_regclass('page_memories')" in sql and "format_type" in sql:
             res.fetchall.return_value = [("citation", "character varying(512)")]
+        elif "to_regclass('fs_chunks')" in sql and "format_type" in sql:
+            res.fetchall.return_value = [("citation", "character varying(512)")]
         elif "to_regclass('fs_chunks')" in sql:
             res.fetchall.return_value = [("id",)]
         elif "to_regclass('page_memories')" in sql:
@@ -640,3 +642,403 @@ def test_embeddings_models_and_config_validation(monkeypatch):
         mp.setenv("KRUSCH_FS_NODE", "krusch,kruschdev")
         with pytest.raises(argparse.ArgumentTypeError):
             get_host_node(None)
+
+
+def test_r02_fleet_root_errors_tilde_dedupe_fast_hash_and_known_privacy(tmp_path):
+    from krusch_fs.fleet import _dedupe_normalized_roots
+
+    # Item 1: os.lstat propagates non-ENOENT OSError (e.g. PermissionError) -> complete=False
+    unreadable_dir = tmp_path / "no_exec"
+    unreadable_dir.mkdir()
+    target_inside = unreadable_dir / "child.md"
+    target_inside.write_text("secret\n", encoding="utf-8")
+    # ENOTDIR: treating a regular file as a parent directory triggers NotADirectoryError (OSError, not FileNotFoundError)
+    not_a_dir_child = tmp_path / "regular_file"
+    not_a_dir_child.write_text("hi\n", encoding="utf-8")
+    bad_parent_root = str(not_a_dir_child / "child.md")
+    enotdir_res = _run_remote_scanner(
+        {"roots": [bad_parent_root], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True}
+    )
+    meta = enotdir_res[-1]
+    assert meta["__krusch_fs_meta__"] is True
+    assert meta["complete"] is False
+    assert any("root_stat:" in e for e in meta["errors"])
+
+    # Missing root (FileNotFoundError) is still skipped cleanly with complete=True
+    missing_res = _run_remote_scanner(
+        {"roots": [str(tmp_path / "does_not_exist")], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True}
+    )
+    assert missing_res[-1]["complete"] is True
+    assert missing_res[-1]["errors"] == []
+
+    # Broken symlink root is skipped cleanly with complete=True
+    broken_link = tmp_path / "broken_link"
+    broken_link.symlink_to(tmp_path / "nowhere")
+    sym_res = _run_remote_scanner(
+        {"roots": [str(broken_link)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True}
+    )
+    assert sym_res[-1]["complete"] is True
+    assert sym_res[-1]["errors"] == []
+
+    # Item 2: _dedupe_normalized_roots does NOT collapse ~/../shared before tilde expansion
+    deduped = _dedupe_normalized_roots(["~/../shared/", "~/../shared", "~/", "~", "~/docs/", "~/docs", "/etc/../etc/"])
+    assert deduped == ["~/../shared", "~", "~/docs", "/etc"]
+
+    # Item 3: Remote fast_hash hashes non-.env files <= 50 MiB identically to local compute_fast_file_hash
+    # Use a 21 MiB binary (metadata_only) file — old remote cap was 20 MiB
+    big_bin = tmp_path / "archive.bin"
+    expected_h = hashlib.sha256()
+    with open(big_bin, "wb") as f:
+        for i in range(21):
+            block = (b"Z" if i == 5 else b"x") * (1024 * 1024)
+            f.write(block)
+            expected_h.update(block)
+    local_hash = compute_fast_file_hash(str(big_bin))
+    assert local_hash == expected_h.hexdigest()
+    bin_res = _run_remote_scanner(
+        {"roots": [str(big_bin)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True}
+    )
+    assert bin_res[0]["privacy_level"] == "metadata_only"
+    assert bin_res[0]["file_hash"] == local_hash
+
+    # Item 9: Remote known_privacy forces re-transfer when privacy tier changes even if hash matches
+    note = tmp_path / "note.md"
+    note.write_text("# Hello\nFresh body\n", encoding="utf-8")
+    note_hash = compute_fast_file_hash(str(note))
+    # Backward compatibility: known_privacy omitted -> unchanged=True, text_content=None
+    compat_res = _run_remote_scanner(
+        {"roots": [str(note)], "known_hashes": {str(note): note_hash}, "max_depth": 2, "max_files": 10, "emit_meta": True}
+    )
+    assert compat_res[0]["unchanged"] is True
+    assert compat_res[0]["text_content"] is None
+    # Mismatched known_privacy -> unchanged=False, text_content populated
+    mismatch_res = _run_remote_scanner(
+        {
+            "roots": [str(note)],
+            "known_hashes": {str(note): note_hash},
+            "known_privacy": {str(note): "metadata_only"},
+            "max_depth": 2,
+            "max_files": 10,
+            "emit_meta": True,
+        }
+    )
+    assert mismatch_res[0]["unchanged"] is False
+    assert "Fresh body" in mismatch_res[0]["text_content"]
+    # Matching known_privacy -> unchanged=True, text_content=None
+    match_res = _run_remote_scanner(
+        {
+            "roots": [str(note)],
+            "known_hashes": {str(note): note_hash},
+            "known_privacy": {str(note): "standard"},
+            "max_depth": 2,
+            "max_files": 10,
+            "emit_meta": True,
+        }
+    )
+    assert match_res[0]["unchanged"] is True
+    assert match_res[0]["text_content"] is None
+
+
+def test_r02_systemd_continuation_conf_dropin_and_env_comment_parity(tmp_path):
+    from krusch_fs.shield import redact_secret_tokens, scan_for_secret_leak
+
+    # Items 4, 10, 11: Unquoted embedded quotes, escaped spaces, multiline quotes across comments, and .conf drop-ins
+    dropin_content = (
+        "[Mount]\n"
+        'Environment=KEY="secret with spaces" OTHER=esc\\ val\\ here\n'
+        'Environment="MULTI=first secret part \\\n'
+        "# systemd comment inside continuation\n"
+        "; semicolon comment inside continuation\n"
+        '  second secret part" TAIL=after_val\n'
+        'Environment=EMB="emb line1 \\\n'
+        "# another comment\n"
+        '  emb line2" END=final_secret\n'
+        "What=/dev/sdb1\n"
+    )
+    dropin = tmp_path / "override.conf"
+    dropin.write_text(dropin_content, encoding="utf-8")
+
+    # Local shield.py parser
+    local_res, _ = parse_os_file_with_nexus(str(dropin), PrivacyLevel.STANDARD, "h-conf")
+    local_txt = "\n".join(p.text for p in local_res.pages)
+
+    # Remote fleet.py scanner
+    rem_scan = _run_remote_scanner(
+        {"roots": [str(dropin)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True}
+    )
+    remote_txt = rem_scan[0]["text_content"]
+
+    # Remote shield.py parser over streamed text
+    rem_parsed, _ = parse_remote_text_with_nexus(str(dropin), remote_txt, PrivacyLevel.STANDARD, "h-conf")
+    rem_parsed_txt = "\n".join(p.text for p in rem_parsed.pages)
+
+    leaked_tokens = (
+        "secret with spaces",
+        "esc",
+        "val",
+        "here",
+        "first secret part",
+        "second secret part",
+        "after_val",
+        "emb line1",
+        "emb line2",
+        "final_secret",
+    )
+    for label, txt in (("local", local_txt), ("remote_scan", remote_txt), ("remote_parsed", rem_parsed_txt)):
+        for tok in leaked_tokens:
+            assert tok not in txt, f"Leaked {tok!r} in {label}: {txt}"
+        assert "KEY=[REDACTED]" in txt
+        assert "OTHER=[REDACTED]" in txt
+        assert "TAIL=[REDACTED]" in txt
+        assert "END=[REDACTED]" in txt
+        assert "# systemd comment inside continuation" in txt
+        assert "; semicolon comment inside continuation" in txt
+        assert "# another comment" in txt
+
+    # Item 5: Benign "# See PRIVATE KEY documentation" preserved identically locally & remotely
+    env_p = tmp_path / ".env.doc"
+    env_p.write_text(
+        "# See PRIVATE KEY documentation\n"
+        "# URL https://user:${DB_PASS}@db.internal\n"
+        "# Real leak https://admin:supersecretpw@db.internal\n"
+        "# -----BEGIN RSA PRIVATE KEY-----\n"
+        "TOKEN=val123\n",
+        encoding="utf-8",
+    )
+    local_env_res, _ = redact_env_content_to_pages(str(env_p), ".env.doc", "h-env")
+    local_env_txt = local_env_res.pages[0].text
+    rem_env_scan = _run_remote_scanner(
+        {"roots": [str(env_p)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True}
+    )
+    remote_env_txt = rem_env_scan[0]["text_content"]
+    assert local_env_txt == remote_env_txt
+    assert "# See PRIVATE KEY documentation" in local_env_txt
+    assert "# URL https://user:${DB_PASS}@db.internal" in local_env_txt
+    assert "supersecretpw" not in local_env_txt
+    assert "BEGIN RSA PRIVATE KEY" not in local_env_txt
+    assert local_env_txt.count("# [REDACTED_COMMENT]") == 2
+
+    # Item 12: redact_secret_tokens helper reuses _SECRET_LEAK_PATTERNS without breaking scan_for_secret_leak
+    sample = (
+        "leak=sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234 "
+        "url=postgres://alice:hunter2pw@db.internal/app "
+        "env_url=postgres://alice:${PG_PASS}@db.internal/app "
+        "doc=See PRIVATE KEY docs"
+    )
+    cleaned = redact_secret_tokens(sample)
+    assert "sk-ant-" not in cleaned
+    assert "hunter2pw" not in cleaned
+    assert "${PG_PASS}" in cleaned
+    assert "PRIVATE KEY docs" in cleaned
+    assert scan_for_secret_leak(cleaned) is None
+    assert scan_for_secret_leak(sample) is not None
+
+
+def test_r02_probe_deadline_exact_limits_dedup_repos_and_sentinel(tmp_path, monkeypatch):
+    # Item 6: probe_node_ssh never inflates timeout beyond remaining monotonic deadline
+    recorded_timeouts = []
+    now = [100.0]
+
+    def fake_monotonic():
+        return now[0]
+
+    def fake_run(cmd, *args, **kwargs):
+        recorded_timeouts.append(kwargs["timeout"])
+        now[0] += 0.08
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
+
+    with monkeypatch.context() as mp:
+        mp.setattr(time, "monotonic", fake_monotonic)
+        mp.setattr(subprocess, "run", fake_run)
+        fleet_map = {"r1": {"local": False, "ssh_targets": ["h1", "h2", "h3"]}}
+        assert probe_node_ssh("r1", timeout_sec=0.1, fleet_map=fleet_map) is None
+        assert len(recorded_timeouts) == 2
+        assert recorded_timeouts[0] == pytest.approx(0.1)
+        assert recorded_timeouts[1] == pytest.approx(0.02)
+
+        # Zero deadline spawns no subprocess
+        recorded_timeouts.clear()
+        assert probe_node_ssh("r1", timeout_sec=0.0, fleet_map=fleet_map) is None
+        assert recorded_timeouts == []
+
+    # Item 7: Exact-limit repo handoff reports truncated=False, complete=True
+    single_repo = tmp_path / "single_repo"
+    (single_repo / ".git").mkdir(parents=True)
+    (single_repo / "README.md").write_text("# Only Readme\n", encoding="utf-8")
+    exact_res = _run_remote_scanner(
+        {"roots": [str(single_repo)], "known_hashes": {}, "max_depth": 2, "max_files": 1, "emit_meta": True}
+    )
+    assert len(exact_res) == 2
+    assert exact_res[-1]["truncated"] is False
+    assert exact_res[-1]["complete"] is True
+
+    # Depth limit with only empty/ignored dirs beneath does NOT report truncated=True
+    # (isolate subprocess from any enclosing /.git on temp filesystem ancestor like /tmp/.git)
+    def _run_scanner_no_ancestor_git(payload_obj: dict, ancestor_root: str) -> list[dict]:
+        script_code = REMOTE_SCANNER_SCRIPT_TEMPLATE.replace(
+            "__PAYLOAD_JSON_STR__", json.dumps(json.dumps(payload_obj))
+        )
+        prefix = (
+            "import os\n"
+            "_orig_exists = os.path.exists\n"
+            f"_ignore_git = os.path.join({ancestor_root!r}, '.git')\n"
+            "os.path.exists = lambda p: False if os.path.abspath(str(p)) == _ignore_git else _orig_exists(p)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", prefix + script_code], capture_output=True, text=True, check=True)
+        return [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+
+    shallow = tmp_path / "shallow"
+    (shallow / "empty_sub" / "nested_empty").mkdir(parents=True)
+    (shallow / "ignored_sub" / "node_modules").mkdir(parents=True)
+    (shallow / "ignored_sub" / "node_modules" / "pkg.js").write_text("x=1\n", encoding="utf-8")
+    (shallow / "top.md").write_text("top\n", encoding="utf-8")
+    depth_clean = _run_scanner_no_ancestor_git(
+        {"roots": [str(shallow)], "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    assert len([e for e in depth_clean if not e.get("__krusch_fs_meta__")]) == 1
+    assert depth_clean[-1]["truncated"] is False
+    assert depth_clean[-1]["complete"] is True
+
+    # Depth limit with an eligible file beneath DOES report truncated=True
+    (shallow / "empty_sub" / "deep.md").write_text("deep\n", encoding="utf-8")
+    depth_trunc = _run_scanner_no_ancestor_git(
+        {"roots": [str(shallow)], "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    assert len([e for e in depth_trunc if not e.get("__krusch_fs_meta__")]) == 1
+    assert depth_trunc[-1]["truncated"] is True
+    assert depth_trunc[-1]["complete"] is False
+
+    # Carbon #7: Duplicate subdir roots under same repo emit handoff only once
+    multi_sub = tmp_path / "multi_repo"
+    (multi_sub / ".git").mkdir(parents=True)
+    (multi_sub / "README.md").write_text("# Shared\n", encoding="utf-8")
+    sub_a = multi_sub / "a"
+    sub_b = multi_sub / "b"
+    sub_a.mkdir()
+    sub_b.mkdir()
+    dedup_repo_res = _run_remote_scanner(
+        {"roots": [str(sub_a), str(sub_b)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True}
+    )
+    repo_entries = [r for r in dedup_repo_res if not r.get("__krusch_fs_meta__")]
+    assert len(repo_entries) == 1
+    assert repo_entries[0]["file_path"] == str(multi_sub / "README.md")
+
+    # Item 8: _is_valid_remote_entry bounds & strict bool meta sentinel checks
+    base_entry = {
+        "file_path": "/etc/hosts",
+        "device_id": "1",
+        "inode": 42,
+        "size_bytes": 10,
+        "mtime": 1.0,
+        "atime": 1.0,
+        "privacy_level": "standard",
+        "file_hash": "abc",
+        "unchanged": False,
+        "text_content": "ok",
+    }
+    bad_entries = [
+        dict(base_entry, inode=1 << 64),
+        dict(base_entry, text_content=123),
+        dict(base_entry, unchanged="false"),
+    ]
+    good_meta = {
+        "__krusch_fs_meta__": True,
+        "complete": True,
+        "truncated": False,
+        "errors": [],
+        "resolved_roots": {},
+    }
+    stdout_entries = "\n".join(json.dumps(x) for x in [*bad_entries, good_meta])
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=stdout_entries, stderr=""),
+    )
+    res_invalid = stream_remote_node_entries("10.0.0.10", ["/etc"], {})
+    assert len(res_invalid) == 0
+    assert res_invalid.complete is False
+    assert len(res_invalid.errors) == 3
+
+    # Non-bool complete/truncated strings on meta sentinel are rejected (never coerced to True)
+    bad_meta = {
+        "__krusch_fs_meta__": True,
+        "complete": "false",
+        "truncated": "false",
+        "errors": [],
+        "resolved_roots": {},
+    }
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=json.dumps(bad_meta), stderr=""),
+    )
+    res_bad_meta = stream_remote_node_entries("10.0.0.10", ["/etc"], {})
+    assert res_bad_meta.complete is False
+    assert res_bad_meta.truncated is False
+    assert any("invalid_meta_complete" in e for e in res_bad_meta.errors)
+    assert any("invalid_meta_truncated" in e for e in res_bad_meta.errors)
+
+
+def test_r02_store_fs_chunk_text_driver_sqlite_memory_and_backend_validation(monkeypatch):
+    from krusch_fs.store import FSChunk
+
+    # Item 13: FSChunk.citation, header, locator widened to Text + included in PG migration
+    for col in (FSChunk.citation, FSChunk.header, FSChunk.locator):
+        assert isinstance(col.type, Text)
+
+    executed = []
+    mock_conn = MagicMock()
+
+    def fake_exec(stmt):
+        sql = str(stmt)
+        executed.append(sql)
+        res = MagicMock()
+        if "to_regclass('fs_chunks')" in sql and "format_type" in sql:
+            res.fetchall.return_value = [
+                ("citation", "character varying(512)"),
+                ("header", "character varying(512)"),
+                ("locator", "character varying(512)"),
+            ]
+        elif "to_regclass('fs_chunks')" in sql:
+            res.fetchall.return_value = [("id",)]
+        else:
+            res.fetchall.return_value = []
+        return res
+
+    mock_conn.execute.side_effect = fake_exec
+    mock_eng = MagicMock()
+    mock_eng.dialect.name = "postgresql"
+    mock_eng.begin.return_value.__enter__.return_value = mock_conn
+    assert _migrate_postgres_columns(mock_eng) is True
+    assert any("ALTER TABLE fs_chunks ALTER COLUMN citation TYPE TEXT" in s for s in executed)
+    assert any("ALTER TABLE fs_chunks ALTER COLUMN header TYPE TEXT" in s for s in executed)
+    assert any("ALTER TABLE fs_chunks ALTER COLUMN locator TYPE TEXT" in s for s in executed)
+
+    # Item 14: Driver-qualified sqlite+pysqlite:///:memory: uses StaticPool and shares state across threads
+    eng_drv, _ = create_db_session_factory("sqlite+pysqlite:///:memory:")
+    assert isinstance(eng_drv.pool, StaticPool)
+    with eng_drv.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO fs_files (host_node, workspace, device_id, inode, file_path, parent_path, file_name, extension, mime_type, size_bytes, mtime, atime, file_hash, total_pages, privacy_level, is_deleted) "
+                "VALUES ('n1', 'user_docs', '0', 1, '/tmp/drv.md', '/tmp', 'drv.md', '.md', 'text/plain', 5, 0.0, 0.0, 'hdrv', 1, 'standard', 0)"
+            )
+        )
+    seen = []
+    t = threading.Thread(target=lambda: seen.append(eng_drv.connect().execute(text("SELECT count(*) FROM fs_files")).scalar()))
+    t.start()
+    t.join()
+    assert seen == [1]
+
+    # Item 15: validate_default=True rejects invalid KRUSCH_FS_EMBED_BACKEND env default
+    monkeypatch.setenv("KRUSCH_FS_EMBED_BACKEND", "olama")
+    with pytest.raises(ValidationError):
+        KruschFSConfig()
+
+    # Early-return validation in embed_batch([]) and calibrate_query_similarity(0.0)
+    with pytest.raises(ValueError, match="Invalid embed_backend"):
+        embed_batch([], backend="olama")
+    with pytest.raises(ValueError, match="Invalid embed_backend"):
+        calibrate_query_similarity(0.0, backend="olama")

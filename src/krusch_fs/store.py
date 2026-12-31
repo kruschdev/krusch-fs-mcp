@@ -40,6 +40,7 @@ from sqlalchemy import (
     event,
     text,
 )
+from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship
 from sqlalchemy.pool import StaticPool
 
@@ -344,9 +345,9 @@ class FSChunk(Base):
     page_number = Column(Integer, nullable=False, index=True)
     printed_page = Column(String(64), nullable=True)
     chunk_index = Column(Integer, nullable=False, default=0)
-    citation = Column(String(512), nullable=False)
-    header = Column(String(512), nullable=True)
-    locator = Column(String(512), nullable=True)
+    citation = Column(Text, nullable=False)
+    header = Column(Text, nullable=True)
+    locator = Column(Text, nullable=True)
     content = Column(Text, nullable=False)
     source_hash = Column(String(64), nullable=False, index=True)
     char_start = Column(Integer, nullable=True)
@@ -601,7 +602,7 @@ def _migrate_postgres_columns(engine) -> bool:
     """
     Idempotently migrate PostgreSQL columns:
     - Widen fs_files.inode and size_bytes from INTEGER to BIGINT.
-    - Widen fs_pages.section_header/locator/citation and page_memories.locator/citation to TEXT.
+    - Widen fs_pages.section_header/locator/citation, fs_chunks.citation/header/locator, and page_memories.locator/citation to TEXT.
     - Add embedding_blob BYTEA and embed_model VARCHAR(128) (+ indexes) on fs_chunks and page_memories.
     """
     if getattr(engine.dialect, "name", "") != "postgresql":
@@ -610,6 +611,7 @@ def _migrate_postgres_columns(engine) -> bool:
     with engine.begin() as conn:
         text_targets = [
             ("fs_pages", ("section_header", "locator", "citation")),
+            ("fs_chunks", ("citation", "header", "locator")),
             ("page_memories", ("locator", "citation")),
         ]
         for table_name, cols in text_targets:
@@ -666,17 +668,22 @@ def _migrate_postgres_columns(engine) -> bool:
 
 def create_db_session_factory(db_url: str):
     """Initialize SQLite WAL or PostgreSQL engine, create tables, and migrate SQLite FTS5/BLOB columns."""
-    if db_url.startswith("sqlite"):
-        is_memory_sqlite = db_url in ("sqlite://", "sqlite:///:memory:")
-        if db_url.startswith("sqlite:///"):
-            db_path = db_url.replace("sqlite:///", "", 1).split("?", 1)[0]
-            if not db_path or db_path == ":memory:":
-                is_memory_sqlite = True
-            elif db_path.startswith("file:"):
-                if "mode=memory" in db_url:
-                    is_memory_sqlite = True
-            else:
-                Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    parsed_url = make_url(db_url)
+    is_sqlite = parsed_url.get_backend_name() == "sqlite"
+    if is_sqlite:
+        db_name = parsed_url.database
+        query_mode = parsed_url.query.get("mode")
+        if isinstance(query_mode, (list, tuple)):
+            is_query_memory = "memory" in query_mode
+        else:
+            is_query_memory = query_mode == "memory"
+        is_memory_sqlite = (
+            db_name in (None, "", ":memory:")
+            or is_query_memory
+            or (isinstance(db_name, str) and db_name.startswith("file::memory:"))
+        )
+        if not is_memory_sqlite and db_name and not db_name.startswith("file:"):
+            Path(db_name).parent.mkdir(parents=True, exist_ok=True)
         engine_kwargs: Dict[str, Any] = {
             "connect_args": {"check_same_thread": False, "timeout": 10.0},
         }
@@ -696,7 +703,7 @@ def create_db_session_factory(db_url: str):
         engine = create_engine(db_url, pool_pre_ping=True)
 
     Base.metadata.create_all(bind=engine)
-    if db_url.startswith("sqlite"):
+    if is_sqlite:
         _migrate_sqlite_schema_and_fts5(engine)
     elif getattr(engine.dialect, "name", "") == "postgresql":
         _migrate_postgres_columns(engine)

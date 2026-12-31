@@ -10,9 +10,10 @@ Implements:
 6. Hybrid RRF Search (`page_memories` + `fs_chunks`) with Dual-Clock Recency Decay and `host_node` filtering
 """
 
-import fnmatch
 import hashlib
+import inspect
 import os
+import posixpath
 import re
 import json
 import logging
@@ -275,6 +276,118 @@ def _tombstone_file_path(file_path: str, file_id: int) -> str:
     return f"{file_path[:max_prefix]}{suffix}"
 
 
+_TOMBSTONE_RE = re.compile(r"#replaced:\d+:\d+$")
+
+_URL_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:password|passwd|pwd|token|secret|api_key|sslpassword)=)[^&#\s]*",
+    flags=re.IGNORECASE,
+)
+
+
+def _redact_url_query_secrets(url_str: str) -> str:
+    """Mask secret-bearing URL query parameters case-insensitively."""
+    if not url_str:
+        return url_str
+    return _URL_QUERY_SECRET_RE.sub(r"\1<redacted>", url_str)
+
+
+def format_public_status(status_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a status dictionary safe for external CLI/MCP output (masks SQLite paths and URL secrets)."""
+    out = dict(status_dict)
+    raw_db_url = out.get("db_url")
+    if isinstance(raw_db_url, str):
+        if raw_db_url.lower().startswith("sqlite"):
+            out["db_url"] = "sqlite://<redacted-path>"
+        else:
+            out["db_url"] = _redact_url_query_secrets(raw_db_url)
+    return out
+
+
+def _normalize_roots(
+    scanned_roots: Optional[List[str]],
+    resolved_roots: Optional[Dict[str, str]] = None,
+    *,
+    use_posix: bool = False,
+) -> List[str]:
+    if not scanned_roots:
+        return []
+    norm_roots: List[str] = []
+    r_map = resolved_roots or {}
+    path_mod = posixpath if use_posix else os.path
+    for r in scanned_roots:
+        if not r:
+            continue
+        r_abs = r_map.get(r) or r_map.get(r.rstrip("/"))
+        if not r_abs and path_mod.isabs(r):
+            r_abs = r
+        if not r_abs:
+            continue
+        r_norm = path_mod.normpath(r_abs)
+        if r_norm not in norm_roots:
+            norm_roots.append(r_norm)
+    return norm_roots
+
+
+def _is_under_roots(
+    fpath: str,
+    canonical_roots: List[str],
+    *,
+    use_posix: bool = False,
+) -> bool:
+    if not canonical_roots:
+        return False
+    path_mod = posixpath if use_posix else os.path
+    f_norm = path_mod.normpath(fpath)
+    for nr in canonical_roots:
+        if nr == "/":
+            if f_norm.startswith("/"):
+                return True
+        elif f_norm == nr or f_norm.startswith(nr + "/"):
+            return True
+    return False
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern:
+    """Compile a case-insensitive glob pattern where * and ? never cross '/' boundaries."""
+    parts: List[str] = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    parts.append("(?:.*/)?")
+                    i += 3
+                    continue
+                parts.append(".*")
+                i += 2
+                continue
+            parts.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts), flags=re.IGNORECASE)
+
+
+def _simple_stem_token(tok: str) -> str:
+    t = tok.lower()
+    if len(t) >= 6 and t.endswith("ing"):
+        return t[:-3]
+    if len(t) >= 5 and t.endswith("ed"):
+        return t[:-2]
+    if len(t) >= 5 and t.endswith("es"):
+        return t[:-2]
+    if len(t) >= 4 and t.endswith("s") and not t.endswith("ss"):
+        return t[:-1]
+    return t
+
+
 class KruschFSClient:
     """Canonical client for the KruschFS OS & Page-Anchored Memory engine."""
 
@@ -441,6 +554,54 @@ class KruschFSClient:
             else:
                 mem.is_drifted = True
 
+    def _precheck_local_page_bounds(
+        self,
+        node_name: str,
+        abs_path: str,
+        start_page: int,
+        end_page: Optional[int] = None,
+    ) -> None:
+        if node_name != self.config.host_node:
+            return
+        db = self.SessionLocal()
+        try:
+            existing = (
+                db.query(FSFile)
+                .filter(
+                    FSFile.host_node == node_name,
+                    FSFile.file_path == abs_path,
+                    FSFile.is_deleted == False,  # noqa: E712
+                )
+                .first()
+            )
+            if existing is None:
+                return
+            is_oob = start_page > existing.total_pages or (
+                end_page is not None and end_page > existing.total_pages
+            )
+            if not is_oob:
+                return
+            unchanged_or_missing = not os.path.exists(abs_path)
+            if not unchanged_or_missing and os.path.isfile(abs_path):
+                try:
+                    st = os.stat(abs_path)
+                    unchanged_or_missing = (
+                        int(st.st_size) == int(existing.size_bytes)
+                        and float(st.st_mtime) == float(existing.mtime)
+                    )
+                except OSError:
+                    unchanged_or_missing = False
+            if unchanged_or_missing:
+                if end_page is not None and end_page > existing.total_pages:
+                    raise PageNumberOutOfRangeError(
+                        f"Requested end_page {end_page} out of range for {existing.file_name} (1..{existing.total_pages})."
+                    )
+                raise PageNumberOutOfRangeError(
+                    f"Page {start_page} does not exist in {existing.file_name} (total_pages={existing.total_pages})."
+                )
+        finally:
+            db.close()
+
     def _refresh_local_file_if_needed(self, node_name: str, abs_path: str) -> None:
         if node_name != self.config.host_node:
             return
@@ -461,14 +622,52 @@ class KruschFSClient:
                 .first()
             )
             if existing is not None:
-                if not exists_on_disk:
+                if not exists_on_disk or not is_file_on_disk:
                     self._soft_delete_file_row(db, existing)
                     db.commit()
                     raise FileNotFoundError(
-                        f"File no longer exists on disk for node '{node_name}': {abs_path}"
+                        f"File no longer exists as a regular file on disk for node '{node_name}': {abs_path}"
                     )
                 ws_override = existing.workspace
                 handoff_override = existing.handoff_repo
+            elif is_file_on_disk and not os.path.islink(abs_path):
+                deleted_candidates = (
+                    db.query(FSFile)
+                    .filter(
+                        FSFile.host_node == node_name,
+                        FSFile.file_path == abs_path,
+                        FSFile.is_deleted == True,  # noqa: E712
+                    )
+                    .order_by(FSFile.updated_at.desc(), FSFile.id.desc())
+                    .all()
+                )
+                deleted_match = next(
+                    (c for c in deleted_candidates if not _TOMBSTONE_RE.search(c.file_path or "")),
+                    None,
+                )
+                if deleted_match is not None:
+                    try:
+                        st = os.stat(abs_path)
+                        st_dev = str(st.st_dev)
+                        st_ino_db = encode_inode_for_db(int(st.st_ino))
+                        size_b = int(st.st_size)
+                        priv = most_restrictive_privacy_level(
+                            classify_privacy_level(abs_path, size_b, self.config.max_parse_bytes),
+                            classify_privacy_level(os.path.realpath(abs_path), size_b, self.config.max_parse_bytes),
+                        )
+                        same_inode = (
+                            deleted_match.device_id == st_dev
+                            and deleted_match.inode == st_ino_db
+                        )
+                        same_hash = (
+                            priv != PrivacyLevel.VAULT_LOCKED
+                            and deleted_match.file_hash == compute_fast_file_hash(abs_path, size_b)
+                        )
+                        if same_inode or same_hash:
+                            ws_override = deleted_match.workspace
+                            handoff_override = deleted_match.handoff_repo
+                    except OSError:
+                        pass
         finally:
             db.close()
 
@@ -487,6 +686,7 @@ class KruschFSClient:
         device_id: str,
         db_inode: int,
         exclude_id: Optional[int] = None,
+        file_hash: Optional[str] = None,
     ) -> Optional[FSFile]:
         q = db.query(FSFile).filter(
             FSFile.host_node == node_name,
@@ -495,10 +695,15 @@ class KruschFSClient:
         )
         if exclude_id is not None:
             q = q.filter(FSFile.id != exclude_id)
-        return (
-            q.order_by(FSFile.is_deleted.asc(), FSFile.updated_at.desc(), FSFile.id.desc())
-            .first()
-        )
+        candidates = q.order_by(FSFile.is_deleted.asc(), FSFile.updated_at.desc(), FSFile.id.desc()).all()
+        for cand in candidates:
+            if cand.is_deleted:
+                if _TOMBSTONE_RE.search(cand.file_path or ""):
+                    continue
+                if file_hash is None or cand.file_hash != file_hash:
+                    continue
+            return cand
+        return None
 
     def _upsert_parsed_file_pages(
         self,
@@ -605,12 +810,20 @@ class KruschFSClient:
 
             old_page = existing_pages.get(p_num)
             if old_page and old_page.page_hash == p_hash and not force and not effective_was_deleted:
+                new_ocr_applied = bool(page_data.ocr_applied)
+                new_ocr_conf = page_data.confidence
+                new_blocks_changed = (old_page.blocks_json or "") != (blocks_payload or "")
+                old_sec_hdr = old_page.section_header
+                old_locator = old_page.locator
                 meta_changed = (
                     old_page.workspace != target_ws
                     or old_page.printed_page != page_data.printed_page
                     or old_page.section_header != sec_hdr
                     or old_page.locator != page_data.locator
                     or old_page.citation != cit
+                    or new_blocks_changed
+                    or bool(old_page.ocr_applied) != new_ocr_applied
+                    or old_page.ocr_confidence != new_ocr_conf
                 )
                 if meta_changed:
                     old_page.workspace = target_ws
@@ -618,17 +831,23 @@ class KruschFSClient:
                     old_page.section_header = sec_hdr
                     old_page.locator = page_data.locator
                     old_page.citation = cit
+                    old_page.blocks_json = blocks_payload
+                    old_page.ocr_applied = new_ocr_applied
+                    old_page.ocr_confidence = new_ocr_conf
                     old_page.updated_at = datetime.now(timezone.utc)
                     for c_row in db.query(FSChunk).filter(FSChunk.page_id == old_page.id).all():
                         c_row.workspace = target_ws
                         c_row.printed_page = page_data.printed_page
-                        c_row.locator = page_data.locator
+                        if not c_row.header or c_row.header in (old_sec_hdr, "General"):
+                            c_row.header = sec_hdr
+                        if not c_row.locator or c_row.locator == old_locator:
+                            c_row.locator = page_data.locator
                         c_row.citation = format_citation(
                             filename=file_name,
                             page_number=p_num,
                             pdf_page=page_data.pdf_page or p_num,
                             printed_page=page_data.printed_page,
-                            locator=page_data.locator,
+                            locator=c_row.locator,
                             header=c_row.header or sec_hdr,
                         )
                     for m_row in (
@@ -640,6 +859,8 @@ class KruschFSClient:
                         m_row.printed_page = page_data.printed_page
                         m_row.locator = page_data.locator or sec_hdr
                         m_row.citation = cit
+                        if new_blocks_changed:
+                            m_row.bbox = _match_quote_bbox(blocks_payload, m_row.quoted_sentence)
                 live_pages_by_num[p_num] = old_page
                 if _report is not None:
                     _report.pages_unchanged_skipped += 1
@@ -751,21 +972,50 @@ class KruschFSClient:
                 _report.pages_indexed += 1
 
             page_slots = [s for s in auto_slots if s.get("page_number") == p_num]
+            if page_slots:
+                existing_pinned_for_page = (
+                    db.query(PageMemory)
+                    .filter(
+                        PageMemory.file_id == fs_file.id,
+                        PageMemory.page_number == p_num,
+                        PageMemory.auto_extracted == False,  # noqa: E712
+                    )
+                    .all()
+                )
+                pinned_content_keys = {
+                    (pm.category, pm.memory_key, pm.memory_content)
+                    for pm in existing_pinned_for_page
+                }
+                pinned_quote_keys = {
+                    (pm.category, pm.memory_key, pm.quoted_sentence)
+                    for pm in existing_pinned_for_page
+                }
+            else:
+                pinned_content_keys = set()
+                pinned_quote_keys = set()
             for slot in page_slots:
+                s_cat = slot.get("category", "slot")
+                s_key = slot.get("memory_key")
+                s_content = slot["memory_content"]
+                s_quote = slot["quoted_sentence"]
+                if (s_cat, s_key, s_content) in pinned_content_keys or (
+                    s_cat, s_key, s_quote
+                ) in pinned_quote_keys:
+                    continue
                 slot_obj = PageMemory(
                     file_id=fs_file.id,
                     page_id=fs_page.id,
                     workspace=target_ws,
                     page_number=p_num,
                     printed_page=page_data.printed_page,
-                    category=slot.get("category", "slot"),
-                    memory_key=slot.get("memory_key"),
-                    memory_content=slot["memory_content"],
-                    quoted_sentence=slot["quoted_sentence"],
+                    category=s_cat,
+                    memory_key=s_key,
+                    memory_content=s_content,
+                    quoted_sentence=s_quote,
                     citation=cit,
                     locator=slot.get("locator") or page_data.locator,
                     char_start=slot.get("char_start", 0),
-                    char_end=slot.get("char_end", len(slot["quoted_sentence"])),
+                    char_end=slot.get("char_end", len(s_quote)),
                     anchor_page_hash=p_hash,
                     is_drifted=False,
                     auto_extracted=True,
@@ -773,7 +1023,7 @@ class KruschFSClient:
                 pending_embed_records.append(
                     (
                         slot_obj,
-                        f"{slot.get('memory_key', '')} {slot['memory_content']} {slot['quoted_sentence']}",
+                        f"{s_key or ''} {s_content} {s_quote}",
                     )
                 )
                 if _report is not None:
@@ -818,6 +1068,8 @@ class KruschFSClient:
             )
             for mem in pinned_memories:
                 if mem.page_number not in changed_or_removed_pages and not mem.is_drifted and mem.page_number <= total_pages:
+                    if mem.workspace != target_ws:
+                        mem.workspace = target_ws
                     continue
 
                 curr_page = live_pages_by_num.get(mem.page_number)
@@ -829,6 +1081,7 @@ class KruschFSClient:
                     and mem.quoted_sentence in (curr_page.page_text or "")
                 ):
                     pos = curr_page.page_text.find(mem.quoted_sentence)
+                    mem.workspace = target_ws
                     mem.page_id = curr_page.id
                     mem.printed_page = curr_page.printed_page
                     mem.citation = curr_page.citation
@@ -855,6 +1108,7 @@ class KruschFSClient:
                         cand_text = cand_page.page_text or ""
                         if not mem.quoted_sentence or mem.quoted_sentence in cand_text:
                             pos = cand_text.find(mem.quoted_sentence) if mem.quoted_sentence else 0
+                            mem.workspace = target_ws
                             mem.page_id = cand_page.id
                             mem.page_number = cand_page.page_number
                             mem.printed_page = cand_page.printed_page
@@ -876,6 +1130,7 @@ class KruschFSClient:
                 # 2. Same-page substring re-anchoring on modified page
                 if curr_page is not None and mem.quoted_sentence and mem.quoted_sentence in (curr_page.page_text or ""):
                     pos = curr_page.page_text.find(mem.quoted_sentence)
+                    mem.workspace = target_ws
                     mem.page_id = curr_page.id
                     mem.printed_page = curr_page.printed_page
                     mem.citation = curr_page.citation
@@ -897,6 +1152,7 @@ class KruschFSClient:
                         cand_text = cand_page.page_text or ""
                         if mem.quoted_sentence in cand_text:
                             pos = cand_text.find(mem.quoted_sentence)
+                            mem.workspace = target_ws
                             mem.page_id = cand_page.id
                             mem.page_number = cand_page.page_number
                             mem.printed_page = cand_page.printed_page
@@ -917,12 +1173,15 @@ class KruschFSClient:
                     if mem.page_number > total_pages:
                         mem.page_number = total_pages
                     clamped_page = live_pages_by_num.get(mem.page_number)
+                    mem.workspace = target_ws
                     mem.page_id = clamped_page.id if clamped_page is not None else None
                     if clamped_page is not None:
                         mem.printed_page = clamped_page.printed_page
                         mem.citation = clamped_page.citation
                         mem.locator = clamped_page.locator
                     mem.bbox = None
+                    mem.char_start = None
+                    mem.char_end = None
                     mem.is_drifted = True
                     if _report is not None:
                         _report.memories_flagged_drifted += 1
@@ -1024,6 +1283,7 @@ class KruschFSClient:
                     device_id=device_id,
                     db_inode=db_inode,
                     exclude_id=existing_by_path.id if existing_by_path is not None else None,
+                    file_hash=file_hash,
                 )
                 if moved_candidate is not None and not os.path.exists(moved_candidate.file_path):
                     if existing_by_path is not None:
@@ -1103,20 +1363,7 @@ class KruschFSClient:
         resolved_roots: Optional[Dict[str, str]] = None,
     ) -> None:
         """Mark active FSFile rows under scanned_roots that were not seen in the scan as is_deleted=True."""
-        norm_roots: List[str] = []
-        r_map = resolved_roots or {}
-        for r in scanned_roots:
-            if not r:
-                continue
-            r_abs = r_map.get(r) or r_map.get(r.rstrip("/"))
-            if not r_abs and os.path.isabs(r):
-                r_abs = r
-            if not r_abs:
-                continue
-            r_norm = os.path.normpath(r_abs)
-            if r_norm not in norm_roots:
-                norm_roots.append(r_norm)
-
+        norm_roots = _normalize_roots(scanned_roots, resolved_roots)
         if not norm_roots:
             return
 
@@ -1126,20 +1373,10 @@ class KruschFSClient:
             .all()
         )
 
-        def _is_under_roots(fpath: str) -> bool:
-            f_norm = os.path.normpath(fpath)
-            for nr in norm_roots:
-                if nr == "/":
-                    if f_norm.startswith("/"):
-                        return True
-                elif f_norm == nr or f_norm.startswith(nr + "/"):
-                    return True
-            return False
-
         for f in active_files:
             if f.file_path in seen_paths:
                 continue
-            if not _is_under_roots(f.file_path):
+            if not _is_under_roots(f.file_path, norm_roots):
                 continue
             self._soft_delete_file_row(db, f, _report=_report)
         db.commit()
@@ -1152,6 +1389,8 @@ class KruschFSClient:
         _report: Optional[SyncReport] = None,
         force: bool = False,
         seen_remote_paths: Optional[set] = None,
+        scanned_roots: Optional[List[str]] = None,
+        resolved_roots: Optional[Dict[str, str]] = None,
     ) -> Optional[FSFile]:
         """Index a file entry streamed over SSH from a remote fleet node (`compute-node-01`, `storage-node-01`, etc.)."""
         abs_path = entry["file_path"]
@@ -1182,57 +1421,18 @@ class KruschFSClient:
             )
             orig_was_deleted: Optional[bool] = None
 
-            if (
-                entry.get("unchanged")
-                and existing_by_path
-                and entry.get("text_content") is None
-                and existing_by_path.file_hash == file_hash
-                and existing_by_path.privacy_level == privacy.value
-                and not existing_by_path.is_deleted
-            ):
-                ws_changed = existing_by_path.workspace != target_ws
-                existing_by_path.workspace = target_ws
-                existing_by_path.mtime = mtime
-                existing_by_path.atime = atime
-                existing_by_path.size_bytes = size_bytes
-                existing_by_path.device_id = device_id
-                existing_by_path.inode = db_inode
-                if handoff_repo and not existing_by_path.handoff_repo:
-                    existing_by_path.handoff_repo = handoff_repo
-                if ws_changed:
-                    self._update_citations_on_rename(
-                        db,
-                        existing_by_path,
-                        existing_by_path.file_name,
-                        existing_by_path.file_name,
-                    )
-                db.commit()
-                db.refresh(existing_by_path)
-                if _report is not None:
-                    _report.files_unchanged += 1
-                return existing_by_path
+            existing_has_inode = bool(
+                existing_by_path is not None
+                and existing_by_path.inode is not None
+                and decode_inode_from_db(existing_by_path.inode) > 0
+            )
+            identity_mismatch = bool(
+                inode > 0
+                and existing_has_inode
+                and (existing_by_path.device_id != device_id or existing_by_path.inode != db_inode)
+            )
 
-            if (
-                not force
-                and (entry.get("unchanged") or (existing_by_path and existing_by_path.file_hash == file_hash))
-                and existing_by_path
-                and not existing_by_path.is_deleted
-                and existing_by_path.workspace == target_ws
-                and existing_by_path.privacy_level == privacy.value
-            ):
-                existing_by_path.mtime = mtime
-                existing_by_path.atime = atime
-                existing_by_path.size_bytes = size_bytes
-                existing_by_path.device_id = device_id
-                existing_by_path.inode = db_inode
-                if handoff_repo and not existing_by_path.handoff_repo:
-                    existing_by_path.handoff_repo = handoff_repo
-                db.commit()
-                db.refresh(existing_by_path)
-                if _report is not None:
-                    _report.files_unchanged += 1
-                return existing_by_path
-
+            # Resolve changed device/inode identity (tombstone B / transfer A) BEFORE unchanged shortcuts
             if inode > 0 and (
                 existing_by_path is None
                 or existing_by_path.is_deleted
@@ -1245,17 +1445,29 @@ class KruschFSClient:
                     device_id=device_id,
                     db_inode=db_inode,
                     exclude_id=existing_by_path.id if existing_by_path is not None else None,
+                    file_hash=file_hash,
                 )
-                old_path_confirmed_gone = bool(
-                    moved_candidate is not None
-                    and (
-                        moved_candidate.is_deleted
-                        or (
-                            seen_remote_paths is not None
-                            and moved_candidate.file_path not in seen_remote_paths
-                        )
-                    )
-                )
+                old_path_confirmed_gone = False
+                if moved_candidate is not None:
+                    if moved_candidate.is_deleted:
+                        old_path_confirmed_gone = True
+                    elif (
+                        seen_remote_paths is not None
+                        and moved_candidate.file_path not in seen_remote_paths
+                    ):
+                        if scanned_roots is not None or resolved_roots is not None:
+                            canonical_roots = _normalize_roots(
+                                scanned_roots or list((resolved_roots or {}).values()),
+                                resolved_roots,
+                                use_posix=True,
+                            )
+                            old_path_confirmed_gone = _is_under_roots(
+                                moved_candidate.file_path,
+                                canonical_roots,
+                                use_posix=True,
+                            )
+                        else:
+                            old_path_confirmed_gone = True
                 if moved_candidate is not None and old_path_confirmed_gone:
                     if existing_by_path is not None:
                         self._soft_delete_file_row(
@@ -1297,6 +1509,84 @@ class KruschFSClient:
                         return moved_candidate
                     db.flush()
                     existing_by_path = moved_candidate
+                    identity_mismatch = False
+
+            if (
+                entry.get("unchanged")
+                and existing_by_path
+                and entry.get("text_content") is None
+                and existing_by_path.file_hash == file_hash
+                and existing_by_path.privacy_level == privacy.value
+                and not existing_by_path.is_deleted
+                and not identity_mismatch
+            ):
+                ws_changed = existing_by_path.workspace != target_ws
+                existing_by_path.workspace = target_ws
+                existing_by_path.mtime = mtime
+                existing_by_path.atime = atime
+                existing_by_path.size_bytes = size_bytes
+                existing_by_path.device_id = device_id
+                existing_by_path.inode = db_inode
+                if handoff_repo and not existing_by_path.handoff_repo:
+                    existing_by_path.handoff_repo = handoff_repo
+                if ws_changed:
+                    self._update_citations_on_rename(
+                        db,
+                        existing_by_path,
+                        existing_by_path.file_name,
+                        existing_by_path.file_name,
+                    )
+                db.commit()
+                db.refresh(existing_by_path)
+                if _report is not None:
+                    _report.files_unchanged += 1
+                return existing_by_path
+
+            if (
+                not force
+                and (entry.get("unchanged") or (existing_by_path and existing_by_path.file_hash == file_hash))
+                and existing_by_path
+                and not existing_by_path.is_deleted
+                and existing_by_path.workspace == target_ws
+                and existing_by_path.privacy_level == privacy.value
+                and not identity_mismatch
+            ):
+                existing_by_path.mtime = mtime
+                existing_by_path.atime = atime
+                existing_by_path.size_bytes = size_bytes
+                existing_by_path.device_id = device_id
+                existing_by_path.inode = db_inode
+                if handoff_repo and not existing_by_path.handoff_repo:
+                    existing_by_path.handoff_repo = handoff_repo
+                db.commit()
+                db.refresh(existing_by_path)
+                if _report is not None:
+                    _report.files_unchanged += 1
+                return existing_by_path
+
+            # Never replace existing content with a "[STANDARD] ..." placeholder when text_content is absent
+            if (
+                existing_by_path is not None
+                and not existing_by_path.is_deleted
+                and entry.get("text_content") is None
+                and privacy in (PrivacyLevel.STANDARD, PrivacyLevel.KEYS_ONLY)
+                and (
+                    existing_by_path.privacy_level != privacy.value
+                    or (identity_mismatch and existing_by_path.file_hash == file_hash)
+                )
+            ):
+                if existing_by_path.privacy_level == privacy.value and identity_mismatch:
+                    existing_by_path.device_id = device_id
+                    existing_by_path.inode = db_inode
+                    existing_by_path.mtime = mtime
+                    existing_by_path.atime = atime
+                    existing_by_path.size_bytes = size_bytes
+                    existing_by_path.updated_at = datetime.now(timezone.utc)
+                    db.commit()
+                    db.refresh(existing_by_path)
+                if _report is not None:
+                    _report.files_unchanged += 1
+                return existing_by_path
 
             if privacy == PrivacyLevel.VAULT_LOCKED and _report is not None:
                 _report.vault_locked_skipped += 1
@@ -1475,15 +1765,15 @@ class KruschFSClient:
         report.duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return report
 
-    def scan_remote_node(
+    def _scan_remote_node_with_meta(
         self,
         node_name: str,
         roots: Optional[List[str]] = None,
         workspace: Optional[str] = None,
         ssh_target_override: Optional[str] = None,
         force: bool = False,
-    ) -> SyncReport:
-        """Scan a remote computer on the fleet over SSH and index its pages into KruschFS."""
+    ) -> Tuple[SyncReport, bool, List[str]]:
+        """Scan a remote computer over SSH and return `(report, complete, errors)`."""
         t0 = time.perf_counter()
         fleet_map = load_fleet_nodes()
         node_cfg = fleet_map.get(node_name, {})
@@ -1494,7 +1784,12 @@ class KruschFSClient:
             r_clean = (r or "").strip()
             if not r_clean:
                 continue
-            r_norm = r_clean.rstrip("/") or "/"
+            if r_clean.startswith("~"):
+                r_norm = r_clean.rstrip("/") or "/"
+            elif posixpath.isabs(r_clean):
+                r_norm = posixpath.normpath(r_clean)
+            else:
+                r_norm = r_clean.rstrip("/") or "/"
             if r_norm not in seen_root_keys:
                 seen_root_keys.add(r_norm)
                 target_roots.append(r_norm)
@@ -1516,18 +1811,19 @@ class KruschFSClient:
         db = self.SessionLocal()
         try:
             if force:
-                known_hashes = {}
+                known_hashes: Dict[str, str] = {}
+                known_privacy: Dict[str, str] = {}
             else:
                 active_rows = (
                     db.query(FSFile)
                     .filter(FSFile.host_node == node_name, FSFile.is_deleted == False)  # noqa: E712
                     .all()
                 )
-                known_hashes = {
-                    f.file_path: f.file_hash
-                    for f in active_rows
-                    if ws_override is None or f.workspace == ws_override
-                }
+                eligible_rows = [
+                    f for f in active_rows if ws_override is None or f.workspace == ws_override
+                ]
+                known_hashes = {f.file_path: f.file_hash for f in eligible_rows}
+                known_privacy = {f.file_path: f.privacy_level for f in eligible_rows}
             for r_path in target_roots:
                 ws_zone = classify_workspace_zone(r_path, workspace)
                 wr = (
@@ -1551,11 +1847,26 @@ class KruschFSClient:
         finally:
             db.close()
 
-        entries = stream_remote_node_entries(
-            ssh_target=ssh_target,
-            roots=target_roots,
-            known_hashes=known_hashes,
-        )
+        stream_kwargs: Dict[str, Any] = {
+            "ssh_target": ssh_target,
+            "roots": target_roots,
+            "known_hashes": known_hashes,
+        }
+        try:
+            sig = inspect.signature(stream_remote_node_entries)
+            accepts_known_privacy = "known_privacy" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_known_privacy = True
+        if accepts_known_privacy:
+            stream_kwargs["known_privacy"] = known_privacy
+
+        entries = stream_remote_node_entries(**stream_kwargs)
+        scan_complete = getattr(entries, "complete", False) is True
+        resolved_roots = getattr(entries, "resolved_roots", None)
+        scan_errors = [str(e) for e in (getattr(entries, "errors", None) or [])]
+
         report.files_discovered = len(entries)
         seen_remote_paths: set = {
             entry["file_path"] for entry in entries if isinstance(entry, dict) and "file_path" in entry
@@ -1567,10 +1878,12 @@ class KruschFSClient:
                 workspace=workspace,
                 _report=report,
                 force=force,
-                seen_remote_paths=seen_remote_paths,
+                seen_remote_paths=(seen_remote_paths if scan_complete else None),
+                scanned_roots=target_roots,
+                resolved_roots=resolved_roots,
             )
 
-        if getattr(entries, "complete", False) is True:
+        if scan_complete:
             db = self.SessionLocal()
             try:
                 self._mark_missing_files_deleted(
@@ -1579,13 +1892,31 @@ class KruschFSClient:
                     scanned_roots=target_roots,
                     seen_paths=seen_remote_paths,
                     _report=report,
-                    resolved_roots=getattr(entries, "resolved_roots", None),
+                    resolved_roots=resolved_roots,
                 )
             finally:
                 db.close()
 
         report.duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return report
+        return report, scan_complete, scan_errors
+
+    def scan_remote_node(
+        self,
+        node_name: str,
+        roots: Optional[List[str]] = None,
+        workspace: Optional[str] = None,
+        ssh_target_override: Optional[str] = None,
+        force: bool = False,
+    ) -> SyncReport:
+        """Scan a remote computer on the fleet over SSH and index its pages into KruschFS."""
+        rep, _, _ = self._scan_remote_node_with_meta(
+            node_name=node_name,
+            roots=roots,
+            workspace=workspace,
+            ssh_target_override=ssh_target_override,
+            force=force,
+        )
+        return rep
 
     def sync_fleet(self, nodes: Optional[List[str]] = None, force: bool = False) -> FleetSyncReport:
         """
@@ -1716,20 +2047,36 @@ class KruschFSClient:
                     )
                     continue
                 try:
-                    rep = self.scan_remote_node(node_name, ssh_target_override=ssh_target, force=force)
-                    online_cnt += 1
-                    total_files += rep.files_indexed
-                    total_pages += rep.pages_indexed
-                    total_memories += rep.memories_auto_extracted
-                    node_results.append(
-                        FleetNodeSyncResult(
-                            host_node=node_name,
-                            role=node_role,
-                            status="indexed",
-                            ssh_target=ssh_target,
-                            report=rep,
-                        )
+                    rep, scan_complete, scan_errors = self._scan_remote_node_with_meta(
+                        node_name,
+                        ssh_target_override=ssh_target,
+                        force=force,
                     )
+                    if not scan_complete and scan_errors:
+                        node_results.append(
+                            FleetNodeSyncResult(
+                                host_node=node_name,
+                                role=node_role,
+                                status="error",
+                                ssh_target=ssh_target,
+                                error="; ".join(scan_errors)[:240],
+                                report=rep,
+                            )
+                        )
+                    else:
+                        online_cnt += 1
+                        total_files += rep.files_indexed
+                        total_pages += rep.pages_indexed
+                        total_memories += rep.memories_auto_extracted
+                        node_results.append(
+                            FleetNodeSyncResult(
+                                host_node=node_name,
+                                role=node_role,
+                                status="indexed",
+                                ssh_target=ssh_target,
+                                report=rep,
+                            )
+                        )
                 except Exception as e:
                     node_results.append(
                         FleetNodeSyncResult(
@@ -1788,6 +2135,7 @@ class KruschFSClient:
                 f"Secret Shield blocked page memory write (INV-FS-BUDGET-04): detected {leak_reason}."
             )
 
+        self._precheck_local_page_bounds(node_name, abs_path, validated_page)
         self._refresh_local_file_if_needed(node_name, abs_path)
 
         db = self.SessionLocal()
@@ -2008,6 +2356,12 @@ class KruschFSClient:
             )
         node_name = self._resolve_node(host_node)
         abs_path = os.path.abspath(os.path.expanduser(file_path)) if node_name == self.config.host_node else file_path
+        self._precheck_local_page_bounds(
+            node_name,
+            abs_path,
+            validated_start,
+            target_end if end_page is not None else None,
+        )
         self._refresh_local_file_if_needed(node_name, abs_path)
 
         db = self.SessionLocal()
@@ -2273,6 +2627,24 @@ class KruschFSClient:
                 overlap = len(q_tokens & blob_tokens) / max(1, len(q_tokens))
                 phrase_bonus = 0.35 if q_lower in lower_blob else 0.0
                 return overlap + phrase_bonus
+
+            def _stem_overlap_score(text_blob: str) -> float:
+                if not q_tokens or not text_blob:
+                    return 0.0
+                lower_blob = text_blob.lower()
+                blob_tokens = set(QUERY_TOKEN_RE.findall(lower_blob))
+                if not blob_tokens:
+                    return 0.0
+                q_stems = {_simple_stem_token(t) for t in q_tokens}
+                b_stems = {_simple_stem_token(t) for t in blob_tokens}
+                hits_cnt = len(q_stems & b_stems)
+                if hits_cnt == 0:
+                    q_prefixes = {t[:4] for t in q_tokens if len(t) >= 5}
+                    if q_prefixes:
+                        hits_cnt = sum(
+                            1 for qp in q_prefixes if any(bt.startswith(qp) for bt in blob_tokens)
+                        )
+                return hits_cnt / max(1, len(q_tokens))
 
             q_vec_is_sparse = False
             if q_vec is not None and len(q_vec) > 0:
@@ -2564,8 +2936,7 @@ class KruschFSClient:
                 snippet = cand["snippet"]
                 d_chunks = disambig_chunks_by_pair.get((file_id, page_num))
                 if d_chunks and p_text:
-                    best_row = None
-                    best_key = (-1.0, 0)
+                    chunk_entries: List[Tuple[str, Any, Any, Any, Any, Any, Any, str]] = []
                     for row in d_chunks:
                         _, _, c_idx, c_cit, c_hdr, c_loc, c_cnt, c_start, c_end, c_bbox = row
                         c_text = c_cnt or ""
@@ -2574,6 +2945,11 @@ class KruschFSClient:
                                 c_text = p_text[c_start:c_end]
                             else:
                                 c_text = p_text
+                        chunk_entries.append((c_text, c_idx, c_cit, c_hdr, c_loc, c_start, c_end, c_bbox))
+
+                    best_row = None
+                    best_key = (-1.0, 0)
+                    for c_text, c_idx, c_cit, c_hdr, c_loc, c_start, c_end, c_bbox in chunk_entries:
                         c_lex = _lexical_score(
                             f"{f_obj.host_node} {f_obj.file_name} {c_hdr or ''} {c_loc or ''} {c_text}"
                         )
@@ -2581,6 +2957,22 @@ class KruschFSClient:
                         if best_row is None or rank_key > best_key:
                             best_key = rank_key
                             best_row = (c_cit, c_hdr, c_loc, c_text, c_start, c_end, c_bbox)
+
+                    if best_key[0] <= 0.0:
+                        best_stem_row = None
+                        best_stem_key = (-1.0, 0)
+                        for c_text, c_idx, c_cit, c_hdr, c_loc, c_start, c_end, c_bbox in chunk_entries:
+                            c_stem = _stem_overlap_score(
+                                f"{f_obj.host_node} {f_obj.file_name} {c_hdr or ''} {c_loc or ''} {c_text}"
+                            )
+                            rank_key = (c_stem, -int(c_idx or 0))
+                            if best_stem_row is None or rank_key > best_stem_key:
+                                best_stem_key = rank_key
+                                best_stem_row = (c_cit, c_hdr, c_loc, c_text, c_start, c_end, c_bbox)
+                        if best_stem_row is not None and best_stem_key[0] > 0.0:
+                            best_row = best_stem_row
+                            best_key = best_stem_key
+
                     if best_row is not None and best_key[0] > 0.0:
                         c_cit, c_hdr, c_loc, c_text, c_start, c_end, c_bbox = best_row
                         bbox_val = None
@@ -2595,15 +2987,16 @@ class KruschFSClient:
                         cand["char_start"] = c_start
                         cand["char_end"] = c_end
                         cand["bbox"] = bbox_val
-                        snippet = (c_text or p_text)[:300].strip()
-                elif (not snippet or cand.get("needs_page_slice")) and p_text:
+                        snippet = (c_text or p_text)[:300].strip() or p_text[:300].strip()
+
+                if (not snippet or (cand.get("needs_page_slice") and not d_chunks)) and p_text:
                     c_start = cand["char_start"]
                     c_end = cand["char_end"]
                     if c_start is not None and c_end is not None:
                         sliced = p_text[c_start:c_end]
                     else:
                         sliced = p_text
-                    snippet = (sliced or p_text)[:300].strip()
+                    snippet = (sliced or p_text)[:300].strip() or p_text[:300].strip()
 
                 raw_page_mems = mems_by_file_page.get((file_id, page_num), [])
                 pinned_mems = [m for m in raw_page_mems if not m.auto_extracted]
@@ -2735,15 +3128,13 @@ class KruschFSClient:
                 raise ValueError("limit must be an integer, not bool")
             effective_limit = min(max(1, int(limit)), 9_223_372_036_854_775_807)
 
+            glob_re = _glob_to_regex(glob_pattern) if glob_pattern is not None else None
+            glob_is_path = bool(glob_pattern and "/" in glob_pattern)
+
             def _matches_glob(row: FSFile) -> bool:
-                if glob_pattern is None:
+                if glob_re is None:
                     return True
-                if "/" in glob_pattern:
-                    norm_pat = glob_pattern.replace("**/", "*")
-                    return fnmatch.fnmatch(row.file_path.lower(), norm_pat) or fnmatch.fnmatch(
-                        row.file_path.lower(), glob_pattern
-                    )
-                return fnmatch.fnmatch(row.file_name.lower(), glob_pattern)
+                return bool(glob_re.match(row.file_path if glob_is_path else row.file_name))
 
             if find_duplicates:
                 dup_q = q.filter(
@@ -2830,7 +3221,9 @@ class KruschFSClient:
                 by_host_node[f.host_node] = by_host_node.get(f.host_node, 0) + 1
 
             try:
-                safe_db_url = make_url(self.config.db_url).render_as_string(hide_password=True)
+                safe_db_url = _redact_url_query_secrets(
+                    make_url(self.config.db_url).render_as_string(hide_password=True)
+                )
             except Exception:
                 safe_db_url = "<redacted-db-url>"
 

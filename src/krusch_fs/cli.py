@@ -17,7 +17,8 @@ import sys
 import re
 import json
 import argparse
-from .client import KruschFSClient
+from sqlalchemy.exc import SQLAlchemyError
+from .client import KruschFSClient, format_public_status
 from .config import validate_nodes, validate_single_node
 from .mcp import main as run_mcp
 
@@ -49,7 +50,9 @@ def validate_workspace(val: str) -> str:
 
 
 def _validate_single_node_arg(val: str) -> str:
-    """Validate a singular --node CLI argument, rejecting comma-separated lists."""
+    """Validate a singular --node CLI argument, rejecting comma-separated lists and 'all'."""
+    if isinstance(val, str) and val.strip().lower() == "all":
+        raise argparse.ArgumentTypeError("Node 'all' is not allowed for single-node commands.")
     try:
         return validate_single_node(val)
     except ValueError as exc:
@@ -156,9 +159,9 @@ def main(argv=None) -> int:
             )
             print(json.dumps([r.model_dump() for r in res], indent=2))
         elif args.cmd == "status":
-            print(json.dumps(client.status(), indent=2))
+            print(json.dumps(format_public_status(client.status()), indent=2))
         return 0
-    except (FileNotFoundError, ValueError, KeyError, ConnectionError, RuntimeError, OSError) as exc:
+    except (FileNotFoundError, ValueError, KeyError, ConnectionError, RuntimeError, OSError, SQLAlchemyError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
