@@ -507,7 +507,7 @@ _SECRET_LEAK_PATTERNS: List[Tuple[re.Pattern, str]] = [
         "AWS Access Key ID (AKIA...)",
     ),
 ]
-_INLINE_URL_SECRET_RE = re.compile(r"://([^/\s:@]+):([^/\s@]+)@")
+_INLINE_URL_SECRET_RE = re.compile(r"://([^/\s:?#@]+):([^/\s?#@]+)@")
 
 
 def scan_for_secret_leak(text: str) -> Optional[str]:

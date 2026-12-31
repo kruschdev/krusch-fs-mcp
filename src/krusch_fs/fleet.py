@@ -246,7 +246,7 @@ _COMMENT_SECRET_RES = [
     re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])"),
     re.compile(r"(?<![A-Za-z0-9_-])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"),
 ]
-_INLINE_URL_SECRET_RE = re.compile(r"://([^/\s:@]+):([^/\s@]+)@")
+_INLINE_URL_SECRET_RE = re.compile(r"://([^/\s:?#@]+):([^/\s?#@]+)@")
 _SYSTEMD_ENV_DIR_RE = re.compile(r"^(\s*Environment\s*=\s*)(.+)$")
 _SYSTEMD_KEY_PREFIX_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
 PRIV_RANK = {"standard": 0, "metadata_only": 1, "keys_only": 2, "vault_locked": 3}
@@ -541,6 +541,9 @@ def _repo_has_eligible_handoff(repo_dir, errors_list):
         cand = os.path.join(repo_dir, doc)
         if not os.path.exists(cand) or os.path.islink(cand):
             continue
+        abs_cand = os.path.abspath(cand)
+        if abs_cand in emitted_paths:
+            continue
         real_cand = os.path.realpath(cand)
         if should_ignore_path(cand) or should_ignore_path(real_cand):
             continue
@@ -567,6 +570,9 @@ def _repo_has_eligible_handoff(repo_dir, errors_list):
                 if low == ".env" or low.startswith(".env.") or low.endswith(".env"):
                     ep = os.path.join(ed, fn)
                     if not os.path.exists(ep) or os.path.islink(ep):
+                        continue
+                    abs_ep = os.path.abspath(ep)
+                    if abs_ep in emitted_paths:
                         continue
                     real_ep = os.path.realpath(ep)
                     if should_ignore_path(ep) or should_ignore_path(real_ep):
@@ -605,6 +611,8 @@ def _has_eligible_file_beneath(start_dirs, errors_list):
                 if os.path.islink(wfpath):
                     continue
                 abs_wfp = os.path.abspath(wfpath)
+                if abs_wfp in emitted_paths:
+                    continue
                 real_wfp = os.path.realpath(abs_wfp)
                 if should_ignore_path(abs_wfp) or should_ignore_path(real_wfp):
                     continue
@@ -626,10 +634,11 @@ def _emit_git_handoff(repo_dir, errors_list):
         cand = os.path.join(repo_dir, doc)
         if not os.path.exists(cand) or os.path.islink(cand):
             continue
+        abs_cand = os.path.abspath(cand)
         real_cand = os.path.realpath(cand)
         if should_ignore_path(cand) or should_ignore_path(real_cand):
             continue
-        if real_cand in emitted_paths:
+        if abs_cand in emitted_paths:
             continue
         try:
             st = os.stat(cand)
@@ -663,7 +672,7 @@ def _emit_git_handoff(repo_dir, errors_list):
                 "handoff_repo": repo_name,
                 "text_content": t_content,
             }))
-            emitted_paths.add(real_cand)
+            emitted_paths.add(abs_cand)
             emitted += 1
         except (OSError, ValueError, UnicodeError) as exc:
             errors_list.append(f"handoff_doc:{cand}:{exc}")
@@ -687,10 +696,11 @@ def _emit_git_handoff(repo_dir, errors_list):
                     ep = os.path.join(ed, fn)
                     if not os.path.exists(ep) or os.path.islink(ep):
                         continue
+                    abs_ep = os.path.abspath(ep)
                     real_ep = os.path.realpath(ep)
                     if should_ignore_path(ep) or should_ignore_path(real_ep):
                         continue
-                    if real_ep in emitted_paths:
+                    if abs_ep in emitted_paths:
                         continue
                     try:
                         st = os.stat(ep)
@@ -721,7 +731,7 @@ def _emit_git_handoff(repo_dir, errors_list):
                             "handoff_repo": None,
                             "text_content": t_content,
                         }))
-                        emitted_paths.add(real_ep)
+                        emitted_paths.add(abs_ep)
                         emitted += 1
                     except (OSError, ValueError, UnicodeError) as exc:
                         errors_list.append(f"handoff_env:{ep}:{exc}")
@@ -761,7 +771,7 @@ for raw_r in roots:
     if should_ignore_path(abs_r) or should_ignore_path(real_r):
         continue
     if stat.S_ISREG(root_st.st_mode):
-        if real_r in emitted_paths:
+        if abs_r in emitted_paths:
             continue
         if emitted >= max_files:
             file_budget_exhausted = True
@@ -772,6 +782,14 @@ for raw_r in roots:
                 classify_privacy(abs_r, st.st_size),
                 classify_privacy(real_r, st.st_size),
             )
+            parent_dir = os.path.dirname(abs_r)
+            base_name = os.path.basename(abs_r)
+            handoff_repo = None
+            if (
+                base_name in ("README.md", "AGENTS.md")
+                and os.path.exists(os.path.join(parent_dir, ".git"))
+            ):
+                handoff_repo = os.path.basename(parent_dir)
             fhash = fast_hash(abs_r, st.st_size, priv, st.st_ino, st.st_mtime)
             unchanged = _is_unchanged(abs_r, fhash, priv)
             text_content = None
@@ -790,10 +808,10 @@ for raw_r in roots:
                 "privacy_level": priv,
                 "file_hash": fhash,
                 "unchanged": unchanged,
-                "handoff_repo": None,
+                "handoff_repo": handoff_repo,
                 "text_content": text_content,
             }))
-            emitted_paths.add(real_r)
+            emitted_paths.add(abs_r)
             emitted += 1
         except (OSError, ValueError, UnicodeError) as exc:
             errors.append(f"file:{abs_r}:{exc}")
@@ -844,7 +862,7 @@ for raw_r in roots:
             real_fpath = os.path.realpath(abs_fpath)
             if should_ignore_path(abs_fpath) or should_ignore_path(real_fpath):
                 continue
-            if real_fpath in emitted_paths:
+            if abs_fpath in emitted_paths:
                 continue
             try:
                 st = os.lstat(abs_fpath)
@@ -878,7 +896,7 @@ for raw_r in roots:
                     "handoff_repo": None,
                     "text_content": t_content,
                 }))
-                emitted_paths.add(real_fpath)
+                emitted_paths.add(abs_fpath)
                 emitted += 1
             except (OSError, ValueError, UnicodeError) as exc:
                 errors.append(f"file:{abs_fpath}:{exc}")

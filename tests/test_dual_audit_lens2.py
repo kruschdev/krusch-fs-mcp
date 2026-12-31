@@ -2503,3 +2503,665 @@ def test_r03_truncated_and_incomplete_fleet_scans_report_error(fs_client, monkey
     rep_err = client.sync_fleet(nodes=["remote-inc"])
     assert rep_err.nodes[0].status == "error"
     assert "ssh read timeout" in (rep_err.nodes[0].error or "")
+
+
+def test_r04_confirmed_live_hardlink_adopts_inode_without_transfer(fs_client):
+    client, _, _ = fs_client
+    text_a = "# Shared\nHardlink source content.\n"
+    text_b = "# Dest\nExisting destination content.\n"
+
+    client.index_remote_entry(
+        "remote-hl-r04",
+        {
+            "file_path": "/srv/hl/a.md",
+            "device_id": "7",
+            "inode": 500,
+            "size_bytes": len(text_a),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "hl_hA",
+            "unchanged": False,
+            "text_content": text_a,
+        },
+    )
+    client.index_remote_entry(
+        "remote-hl-r04",
+        {
+            "file_path": "/srv/hl/b.md",
+            "device_id": "7",
+            "inode": 501,
+            "size_bytes": len(text_b),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "hl_hB",
+            "unchanged": False,
+            "text_content": text_b,
+        },
+    )
+
+    # Complete scan confirms /srv/hl/a.md is still live, and /srv/hl/b.md now shares inode 500
+    with patch("krusch_fs.client.parse_remote_text_with_nexus") as mock_parse:
+        client.index_remote_entry(
+            "remote-hl-r04",
+            {
+                "file_path": "/srv/hl/b.md",
+                "device_id": "7",
+                "inode": 500,
+                "size_bytes": len(text_b),
+                "mtime": 1700000010.0,
+                "atime": 1700000010.0,
+                "privacy_level": "standard",
+                "file_hash": "hl_hB",
+                "unchanged": False,
+                "text_content": None,
+            },
+            seen_remote_paths={"/srv/hl/a.md", "/srv/hl/b.md"},
+            scanned_roots=["/srv/hl"],
+        )
+        mock_parse.assert_not_called()
+
+    db = client.SessionLocal()
+    try:
+        row_a = db.query(FSFile).filter(FSFile.host_node == "remote-hl-r04", FSFile.file_path == "/srv/hl/a.md").first()
+        row_b = db.query(FSFile).filter(FSFile.host_node == "remote-hl-r04", FSFile.file_path == "/srv/hl/b.md").first()
+        assert row_a is not None and not row_a.is_deleted
+        assert decode_inode_from_db(row_a.inode) == 500
+        assert row_b is not None and not row_b.is_deleted
+        assert decode_inode_from_db(row_b.inode) == 500
+        page_b = db.query(FSPage).filter(FSPage.file_id == row_b.id).first()
+        assert "Existing destination content." in page_b.page_text
+    finally:
+        db.close()
+
+    # Also verify with fresh text_content on confirmed live hardlink
+    text_b2 = "# Dest\nUpdated hardlink destination content.\n"
+    client.index_remote_entry(
+        "remote-hl-r04",
+        {
+            "file_path": "/srv/hl/b.md",
+            "device_id": "8",
+            "inode": 500,
+            "size_bytes": len(text_b2),
+            "mtime": 1700000020.0,
+            "atime": 1700000020.0,
+            "privacy_level": "standard",
+            "file_hash": "hl_hB2",
+            "unchanged": False,
+            "text_content": text_b2,
+        },
+        seen_remote_paths={"/srv/hl/a.md", "/srv/hl/b.md"},
+        scanned_roots=["/srv/hl"],
+    )
+    db = client.SessionLocal()
+    try:
+        row_a = db.query(FSFile).filter(FSFile.host_node == "remote-hl-r04", FSFile.file_path == "/srv/hl/a.md").first()
+        row_b = db.query(FSFile).filter(FSFile.host_node == "remote-hl-r04", FSFile.file_path == "/srv/hl/b.md").first()
+        assert row_a is not None and not row_a.is_deleted
+        assert row_b is not None and not row_b.is_deleted
+        assert row_b.device_id == "8"
+        assert decode_inode_from_db(row_b.inode) == 500
+        assert row_b.file_hash == "hl_hB2"
+    finally:
+        db.close()
+
+
+def test_r04_metadata_only_move_preserves_pages_and_handles_reconciliation(fs_client):
+    from krusch_fs.models import SyncReport
+
+    client, _, _ = fs_client
+    doc_text = "# Policy\nKey rotation interval is 30 days.\n"
+
+    # 1) Active move with changed handoff_repo AND text_content=None preserves pages/chunks/memories
+    client.index_remote_entry(
+        "remote-mv-r04",
+        {
+            "file_path": "/srv/mv/policy.md",
+            "device_id": "1",
+            "inode": 1001,
+            "size_bytes": len(doc_text),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "h_pol_1",
+            "unchanged": False,
+            "handoff_repo": "repo-a",
+            "text_content": doc_text,
+        },
+        workspace="user_docs",
+    )
+    mem_pol = client.remember_on_page(
+        "/srv/mv/policy.md",
+        page_number=1,
+        memory_content="Rotate every 30 days",
+        quoted_sentence="Key rotation interval is 30 days.",
+        host_node="remote-mv-r04",
+    )
+
+    rep1 = SyncReport(host_node="remote-mv-r04", scanned_paths=["/srv/mv"])
+    with patch("krusch_fs.client.parse_remote_text_with_nexus") as mock_parse:
+        moved = client.index_remote_entry(
+            "remote-mv-r04",
+            {
+                "file_path": "/srv/mv/policy-repo-b.md",
+                "device_id": "1",
+                "inode": 1001,
+                "size_bytes": len(doc_text),
+                "mtime": 1700000010.0,
+                "atime": 1700000010.0,
+                "privacy_level": "standard",
+                "file_hash": "h_pol_1",
+                "unchanged": True,
+                "handoff_repo": "repo-b",
+                "text_content": None,
+            },
+            workspace="system_config",
+            seen_remote_paths={"/srv/mv/policy-repo-b.md"},
+            scanned_roots=["/srv/mv"],
+            _report=rep1,
+        )
+        mock_parse.assert_not_called()
+
+    assert rep1.files_moved_in_place == 1
+    assert moved.handoff_repo == "repo-b"
+    assert moved.workspace == WorkspaceZone.REPO_BOUNDARIES.value
+    db = client.SessionLocal()
+    try:
+        p = db.query(FSPage).filter(FSPage.file_id == moved.id).first()
+        assert "Key rotation interval is 30 days." in p.page_text
+        assert "[STANDARD]" not in p.page_text
+        assert db.query(FSChunk).filter(FSChunk.file_id == moved.id).count() >= 1
+        m = db.query(PageMemory).filter(PageMemory.id == mem_pol.id).first()
+        assert m.workspace == WorkspaceZone.REPO_BOUNDARIES.value
+        assert m.citation.startswith("policy-repo-b.md")
+    finally:
+        db.close()
+
+    # 2) Active move with force=True AND text_content=None still preserves pages
+    rep2 = SyncReport(host_node="remote-mv-r04", scanned_paths=["/srv/mv"])
+    with patch("krusch_fs.client.parse_remote_text_with_nexus") as mock_parse:
+        moved2 = client.index_remote_entry(
+            "remote-mv-r04",
+            {
+                "file_path": "/srv/mv/policy-final.md",
+                "device_id": "1",
+                "inode": 1001,
+                "size_bytes": len(doc_text),
+                "mtime": 1700000020.0,
+                "atime": 1700000020.0,
+                "privacy_level": "standard",
+                "file_hash": "h_pol_1",
+                "unchanged": True,
+                "handoff_repo": "repo-b",
+                "text_content": None,
+            },
+            workspace="system_config",
+            seen_remote_paths={"/srv/mv/policy-final.md"},
+            scanned_roots=["/srv/mv"],
+            force=True,
+            _report=rep2,
+        )
+        mock_parse.assert_not_called()
+
+    assert rep2.files_moved_in_place == 1
+    assert moved2.file_path == "/srv/mv/policy-final.md"
+    db = client.SessionLocal()
+    try:
+        p = db.query(FSPage).filter(FSPage.file_id == moved2.id).first()
+        assert "Key rotation interval is 30 days." in p.page_text
+        assert "[STANDARD]" not in p.page_text
+    finally:
+        db.close()
+
+    # 3a) Active deferred overwrite collision: active source (mismatched hash) confirmed gone,
+    #     colliding with active destination already holding incoming file_hash
+    src_text = "# Src\nShared fact retained after move.\nOld sentence removed at dest.\n"
+    dst_text = "# Dst\nShared fact retained after move.\nDestination specific details.\n"
+    src_file = client.index_remote_entry(
+        "remote-rc-r04",
+        {
+            "file_path": "/srv/rc/src.md",
+            "device_id": "3",
+            "inode": 2001,
+            "size_bytes": len(src_text),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "h_rc_src",
+            "unchanged": False,
+            "text_content": src_text,
+        },
+        workspace="user_docs",
+    )
+    dst_file = client.index_remote_entry(
+        "remote-rc-r04",
+        {
+            "file_path": "/srv/rc/dst.md",
+            "device_id": "3",
+            "inode": 2002,
+            "size_bytes": len(dst_text),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "h_rc_dst",
+            "unchanged": False,
+            "text_content": dst_text,
+        },
+        workspace="user_docs",
+    )
+    # Matching quote memory, absent quote memory, and duplicate memory already on destination
+    m_match = client.remember_on_page(
+        "/srv/rc/src.md",
+        page_number=1,
+        memory_content="Shared fact memo",
+        quoted_sentence="Shared fact retained after move.",
+        host_node="remote-rc-r04",
+    )
+    m_absent = client.remember_on_page(
+        "/srv/rc/src.md",
+        page_number=1,
+        memory_content="Old fact memo",
+        quoted_sentence="Old sentence removed at dest.",
+        host_node="remote-rc-r04",
+    )
+    m_dup_src = client.remember_on_page(
+        "/srv/rc/src.md",
+        page_number=1,
+        memory_content="Dup memo",
+        quoted_sentence="Shared fact retained after move.",
+        host_node="remote-rc-r04",
+    )
+    client.remember_on_page(
+        "/srv/rc/dst.md",
+        page_number=1,
+        memory_content="Dup memo",
+        quoted_sentence="Shared fact retained after move.",
+        host_node="remote-rc-r04",
+    )
+
+    rep3 = SyncReport(host_node="remote-rc-r04", scanned_paths=["/srv/rc"])
+    with patch("krusch_fs.client.parse_remote_text_with_nexus") as mock_parse:
+        reconciled = client.index_remote_entry(
+            "remote-rc-r04",
+            {
+                "file_path": "/srv/rc/dst.md",
+                "device_id": "3",
+                "inode": 2001,
+                "size_bytes": len(dst_text),
+                "mtime": 1700000050.0,
+                "atime": 1700000050.0,
+                "privacy_level": "standard",
+                "file_hash": "h_rc_dst",
+                "unchanged": True,
+                "handoff_repo": "repo-rc",
+                "text_content": None,
+            },
+            workspace="system_config",
+            seen_remote_paths={"/srv/rc/dst.md"},
+            scanned_roots=["/srv/rc"],
+            _report=rep3,
+        )
+        mock_parse.assert_not_called()
+
+    assert rep3.files_moved_in_place == 1
+    assert reconciled.id == dst_file.id
+    assert decode_inode_from_db(reconciled.inode) == 2001
+    assert reconciled.workspace == WorkspaceZone.REPO_BOUNDARIES.value
+    assert reconciled.handoff_repo == "repo-rc"
+
+    db = client.SessionLocal()
+    try:
+        src_after = db.query(FSFile).filter(FSFile.id == src_file.id).first()
+        assert src_after.is_deleted is True
+        assert "#replaced:" in src_after.file_path
+
+        mm = db.query(PageMemory).filter(PageMemory.id == m_match.id).first()
+        assert mm.file_id == dst_file.id
+        assert mm.is_drifted is False
+        assert mm.workspace == WorkspaceZone.REPO_BOUNDARIES.value
+        assert mm.char_start is not None and mm.char_end is not None
+
+        ma = db.query(PageMemory).filter(PageMemory.id == m_absent.id).first()
+        assert ma.file_id == dst_file.id
+        assert ma.page_number == 1
+        assert ma.is_drifted is True
+        assert ma.bbox is None and ma.char_start is None and ma.char_end is None
+        assert ma.workspace == WorkspaceZone.REPO_BOUNDARIES.value
+
+        # Duplicate pinned memory was skipped (not duplicated onto dst_file)
+        md_on_dst = (
+            db.query(PageMemory)
+            .filter(
+                PageMemory.file_id == dst_file.id,
+                PageMemory.memory_content == "Dup memo",
+            )
+            .all()
+        )
+        assert len(md_on_dst) == 1
+        md_src = db.query(PageMemory).filter(PageMemory.id == m_dup_src.id).first()
+        assert md_src.file_id == src_file.id
+    finally:
+        db.close()
+
+    # 3b) Already-deleted source with matching file_hash colliding with active destination
+    del_text = "# Same\nTransferred from soft-deleted source.\n"
+    del_src = client.index_remote_entry(
+        "remote-rc-del",
+        {
+            "file_path": "/srv/del/src.md",
+            "device_id": "4",
+            "inode": 3001,
+            "size_bytes": len(del_text),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "h_del_same",
+            "unchanged": False,
+            "text_content": del_text,
+        },
+        workspace="user_docs",
+    )
+    del_dst = client.index_remote_entry(
+        "remote-rc-del",
+        {
+            "file_path": "/srv/del/dst.md",
+            "device_id": "4",
+            "inode": 3002,
+            "size_bytes": len(del_text),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "h_del_same",
+            "unchanged": False,
+            "text_content": del_text,
+        },
+        workspace="user_docs",
+    )
+    m_del = client.remember_on_page(
+        "/srv/del/src.md",
+        page_number=1,
+        memory_content="Deleted source memo",
+        quoted_sentence="Transferred from soft-deleted source.",
+        host_node="remote-rc-del",
+    )
+    db = client.SessionLocal()
+    try:
+        d_row = db.query(FSFile).filter(FSFile.id == del_src.id).first()
+        client._soft_delete_file_row(db, d_row)
+        db.commit()
+    finally:
+        db.close()
+
+    rep3b = SyncReport(host_node="remote-rc-del", scanned_paths=["/srv/del"])
+    with patch("krusch_fs.client.parse_remote_text_with_nexus") as mock_parse:
+        res_del = client.index_remote_entry(
+            "remote-rc-del",
+            {
+                "file_path": "/srv/del/dst.md",
+                "device_id": "4",
+                "inode": 3001,
+                "size_bytes": len(del_text),
+                "mtime": 1700000060.0,
+                "atime": 1700000060.0,
+                "privacy_level": "standard",
+                "file_hash": "h_del_same",
+                "unchanged": True,
+                "text_content": None,
+            },
+            workspace="system_config",
+            seen_remote_paths={"/srv/del/dst.md"},
+            scanned_roots=["/srv/del"],
+            _report=rep3b,
+        )
+        mock_parse.assert_not_called()
+
+    assert rep3b.files_moved_in_place == 1
+    assert res_del.id == del_dst.id
+    assert decode_inode_from_db(res_del.inode) == 3001
+    db = client.SessionLocal()
+    try:
+        src_del_after = db.query(FSFile).filter(FSFile.id == del_src.id).first()
+        assert src_del_after.is_deleted is True and "#replaced:" in src_del_after.file_path
+        m_del_after = db.query(PageMemory).filter(PageMemory.id == m_del.id).first()
+        assert m_del_after.file_id == del_dst.id
+        assert m_del_after.is_drifted is False
+        assert m_del_after.workspace == "system_config"
+    finally:
+        db.close()
+
+    # 4) unchanged=True carrying mismatched file_hash and text_content=None never writes placeholder
+    with patch("krusch_fs.client.parse_remote_text_with_nexus") as mock_parse:
+        kept = client.index_remote_entry(
+            "remote-rc-r04",
+            {
+                "file_path": "/srv/rc/dst.md",
+                "device_id": "3",
+                "inode": 2001,
+                "size_bytes": len(dst_text),
+                "mtime": 1700000090.0,
+                "atime": 1700000090.0,
+                "privacy_level": "standard",
+                "file_hash": "h_rc_mismatched",
+                "unchanged": True,
+                "text_content": None,
+            },
+            workspace="system_config",
+        )
+        mock_parse.assert_not_called()
+    assert kept.file_hash == "h_rc_dst"
+    db = client.SessionLocal()
+    try:
+        p = db.query(FSPage).filter(FSPage.file_id == dst_file.id).first()
+        assert "Destination specific details." in p.page_text
+        assert "[STANDARD]" not in p.page_text
+    finally:
+        db.close()
+
+
+def test_r04_same_page_hash_multiblock_chunk_bbox_union_parity(fs_client):
+    client, _, _ = fs_client
+    line1 = "First budget line item approved."
+    line2 = "Second budget line item deferred."
+    page_text = f"{line1}\n{line2}"
+    blocks_v1 = [
+        ContentBlock(text=line1, bbox=[10, 20, 100, 40]),
+        ContentBlock(text=line2, bbox=[12, 50, 180, 75]),
+    ]
+    blocks_v2 = [
+        ContentBlock(text=line1, bbox=[20, 30, 120, 50]),
+        ContentBlock(text=line2, bbox=[15, 60, 240, 90]),
+    ]
+
+    db = client.SessionLocal()
+    try:
+        pr1 = ParserResult(
+            filename="multiblock.pdf",
+            mime="application/pdf",
+            detected_mime="application/pdf",
+            file_hash="h_mb_1",
+            parser_name="test",
+            parser_version="1.0",
+            pages=[PageData(index=1, text=page_text, locator="P1", blocks=blocks_v1, char_count=len(page_text))],
+        )
+        f1 = client._upsert_parsed_file_pages(
+            db=db,
+            node_name=client.config.host_node,
+            abs_path="/srv/docs/multiblock.pdf",
+            device_id="1",
+            inode=888,
+            size_bytes=len(page_text),
+            mtime=1700000000.0,
+            atime=1700000000.0,
+            file_hash="h_mb_1",
+            privacy=PrivacyLevel.STANDARD,
+            target_ws="user_docs",
+            handoff_repo=None,
+            parsed_res=pr1,
+            auto_slots=[],
+            existing_by_path=None,
+        )
+        c1 = db.query(FSChunk).filter(FSChunk.file_id == f1.id).first()
+        assert json.loads(c1.bbox) == [10.0, 20.0, 182.0, 105.0]
+
+        # Same page_hash, shifted multi-block coordinates -> matches unioned bbox [15.0, 30.0, 240.0, 120.0]
+        pr2 = ParserResult(
+            filename="multiblock.pdf",
+            mime="application/pdf",
+            detected_mime="application/pdf",
+            file_hash="h_mb_2",
+            parser_name="test",
+            parser_version="1.0",
+            pages=[PageData(index=1, text=page_text, locator="P1", blocks=blocks_v2, char_count=len(page_text))],
+        )
+        client._upsert_parsed_file_pages(
+            db=db,
+            node_name=client.config.host_node,
+            abs_path="/srv/docs/multiblock.pdf",
+            device_id="1",
+            inode=888,
+            size_bytes=len(page_text),
+            mtime=1700000001.0,
+            atime=1700000001.0,
+            file_hash="h_mb_2",
+            privacy=PrivacyLevel.STANDARD,
+            target_ws="user_docs",
+            handoff_repo=None,
+            parsed_res=pr2,
+            auto_slots=[],
+            existing_by_path=f1,
+        )
+        c2 = db.query(FSChunk).filter(FSChunk.file_id == f1.id).first()
+        refreshed_bbox = json.loads(c2.bbox)
+        assert refreshed_bbox == [15.0, 30.0, 240.0, 120.0]
+
+        # Compare parity against force=True rebuild
+        client._upsert_parsed_file_pages(
+            db=db,
+            node_name=client.config.host_node,
+            abs_path="/srv/docs/multiblock.pdf",
+            device_id="1",
+            inode=888,
+            size_bytes=len(page_text),
+            mtime=1700000002.0,
+            atime=1700000002.0,
+            file_hash="h_mb_2",
+            privacy=PrivacyLevel.STANDARD,
+            target_ws="user_docs",
+            handoff_repo=None,
+            parsed_res=pr2,
+            auto_slots=[],
+            existing_by_path=f1,
+            force=True,
+        )
+        c_forced = db.query(FSChunk).filter(FSChunk.file_id == f1.id).first()
+        assert json.loads(c_forced.bbox) == refreshed_bbox
+
+        # Also verify union fallback when rebuilt chunk count differs from stored chunks
+        blocks_v3 = [
+            ContentBlock(text=line1, bbox=[1, 2, 50, 10]),
+            ContentBlock(text=line2, bbox=[5, 12, 99, 30]),
+        ]
+        pr3 = ParserResult(
+            filename="multiblock.pdf",
+            mime="application/pdf",
+            detected_mime="application/pdf",
+            file_hash="h_mb_3",
+            parser_name="test",
+            parser_version="1.0",
+            pages=[PageData(index=1, text=page_text, locator="P1", blocks=blocks_v3, char_count=len(page_text))],
+        )
+        with patch("krusch_fs.client.chunk_document_pages", return_value=[]):
+            client._upsert_parsed_file_pages(
+                db=db,
+                node_name=client.config.host_node,
+                abs_path="/srv/docs/multiblock.pdf",
+                device_id="1",
+                inode=888,
+                size_bytes=len(page_text),
+                mtime=1700000003.0,
+                atime=1700000003.0,
+                file_hash="h_mb_3",
+                privacy=PrivacyLevel.STANDARD,
+                target_ws="user_docs",
+                handoff_repo=None,
+                parsed_res=pr3,
+                auto_slots=[],
+                existing_by_path=f1,
+            )
+        c3 = db.query(FSChunk).filter(FSChunk.file_id == f1.id).first()
+        assert json.loads(c3.bbox) == [1.0, 2.0, 99.0, 30.0]
+    finally:
+        db.close()
+
+
+def test_r04_silent_e_stemming_word_boundary_and_stem_priority(fs_client, monkeypatch):
+    from krusch_fs.client import _simple_stem_token
+
+    assert _simple_stem_token("updating") == "updat"
+    assert _simple_stem_token("updated") == "updat"
+    assert _simple_stem_token("updates") == "updat"
+    assert _simple_stem_token("managing") == "manag"
+    assert _simple_stem_token("managed") == "manag"
+    assert _simple_stem_token("manages") == "manag"
+    assert _simple_stem_token("auditing") == "audit"
+    assert _simple_stem_token("audits") == "audit"
+    assert _simple_stem_token("running") == "run"
+    assert _simple_stem_token("runs") == "run"
+    assert _simple_stem_token("auditorium") == "auditorium"
+
+    client, root, _ = fs_client
+    doc = root / "venue_and_sec.md"
+    doc.write_text(
+        "# Facilities\nThe main auditorium holds two hundred guests.\n\n"
+        + " ".join(["spacer"] * 260)
+        + "\n\nQuarterly security audits verify access policies.\n",
+        encoding="utf-8",
+    )
+    client.scan_path(str(doc))
+    monkeypatch.setattr(client, "_embed", lambda *a, **kw: None)
+
+    hits = client.search("audit", limit=3)
+    assert hits
+    assert "audits" in hits[0].snippet.lower()
+    assert "auditorium" not in hits[0].snippet.lower()
+
+
+def test_r04_negated_glob_class_leading_hyphen(fs_client):
+    from krusch_fs.client import _glob_to_regex
+
+    pat = _glob_to_regex("file[!-a].cfg")
+    assert pat.match("fileb.cfg")
+    assert pat.match("fileB.cfg")
+    assert pat.match("file5.cfg")
+    assert pat.match("fileZ.cfg")
+    assert not pat.match("file-.cfg")
+    assert not pat.match("filea.cfg")
+    assert not pat.match("fileA.cfg")
+    assert not pat.match("file/.cfg")
+
+    client, _, _ = fs_client
+    for fp in (
+        "/etc/file-.cfg",
+        "/etc/filea.cfg",
+        "/etc/fileb.cfg",
+        "/etc/file5.cfg",
+        "/etc/fileZ.cfg",
+    ):
+        client.index_remote_entry(
+            "remote-hyp",
+            {
+                "file_path": fp,
+                "device_id": "1",
+                "inode": abs(hash(fp)) % 100000 + 1,
+                "size_bytes": 10,
+                "mtime": 1700000000.0,
+                "atime": 1700000000.0,
+                "privacy_level": "standard",
+                "file_hash": f"h_{fp}",
+                "unchanged": False,
+                "text_content": "# cfg\n",
+            },
+        )
+    matched = {h.file_path for h in client.locate(pattern="/etc/file[!-a].cfg", host_node="remote-hyp")}
+    assert matched == {"/etc/fileb.cfg", "/etc/file5.cfg", "/etc/fileZ.cfg"}

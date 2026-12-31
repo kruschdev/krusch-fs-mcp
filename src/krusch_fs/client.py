@@ -256,6 +256,50 @@ def _validate_page_number(page_number: object) -> int:
     return parsed
 
 
+def _union_overlapping_blocks_bbox(
+    blocks_json: Optional[str],
+    chunk_text: Optional[str],
+) -> Optional[str]:
+    if not blocks_json or not chunk_text:
+        return None
+    target = chunk_text.strip()
+    if not target:
+        return None
+    try:
+        blocks = json.loads(blocks_json)
+    except Exception:
+        return None
+    if not isinstance(blocks, list):
+        return None
+    xs0: List[float] = []
+    ys0: List[float] = []
+    xs1: List[float] = []
+    ys1: List[float] = []
+    norm_target = " ".join(target.split())
+    for b in blocks:
+        if not isinstance(b, dict):
+            continue
+        b_bbox = b.get("bbox")
+        if not b_bbox or not isinstance(b_bbox, (list, tuple)) or len(b_bbox) < 4:
+            continue
+        b_text = (b.get("text") or "").strip()
+        if not b_text:
+            continue
+        norm_b = " ".join(b_text.split())
+        if b_text in target or target in b_text or norm_b in norm_target or norm_target in norm_b:
+            try:
+                x0, y0, x1, y1 = float(b_bbox[0]), float(b_bbox[1]), float(b_bbox[2]), float(b_bbox[3])
+            except (TypeError, ValueError):
+                continue
+            xs0.append(x0)
+            ys0.append(y0)
+            xs1.append(x1)
+            ys1.append(y1)
+    if not xs0:
+        return None
+    return json.dumps([min(xs0), min(ys0), max(xs1), max(ys1)])
+
+
 def _match_quote_bbox(blocks_json: Optional[str], quote: Optional[str]) -> Optional[str]:
     if not blocks_json or not quote:
         return None
@@ -394,7 +438,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern:
                 esc_stuff = r"\]" + esc_stuff[1:]
             elif esc_stuff.startswith("^") and not negated:
                 esc_stuff = r"\^" + esc_stuff[1:]
-            class_expr = f"[^/{esc_stuff}]" if negated else f"(?!\\/)[{esc_stuff}]"
+            class_expr = f"(?!\\/)[^{esc_stuff}]" if negated else f"(?!\\/)[{esc_stuff}]"
             try:
                 re.compile(class_expr, flags=re.IGNORECASE)
                 parts.append(class_expr)
@@ -425,8 +469,12 @@ def _simple_stem_token(tok: str) -> str:
     if len(t) >= 5 and t.endswith(("sses", "shes", "ches", "xes", "zes")):
         return t[:-2]
     if len(t) >= 4 and t.endswith("s") and not t.endswith("ss"):
-        return t[:-1]
-    return t
+        stem = t[:-1]
+    else:
+        stem = t
+    if len(stem) >= 5 and stem.endswith("e") and not stem.endswith(("ee", "ye", "oe")):
+        return stem[:-1]
+    return stem
 
 
 class KruschFSClient:
@@ -878,7 +926,25 @@ class KruschFSClient:
                     old_page.ocr_applied = new_ocr_applied
                     old_page.ocr_confidence = new_ocr_conf
                     old_page.updated_at = datetime.now(timezone.utc)
-                    for c_row in db.query(FSChunk).filter(FSChunk.page_id == old_page.id).all():
+                    page_chunks = db.query(FSChunk).filter(FSChunk.page_id == old_page.id).all()
+                    rebuilt_bbox_by_idx: Optional[Dict[int, Optional[str]]] = None
+                    if new_blocks_changed and page_chunks:
+                        try:
+                            rebuilt_chunks = chunk_document_pages(
+                                pages=[page_data],
+                                filename=file_name,
+                                file_hash=file_hash,
+                                max_chars=1800,
+                                overlap_chars=150,
+                            )
+                            if len(rebuilt_chunks) == len(page_chunks):
+                                rebuilt_bbox_by_idx = {
+                                    c_idx: (json.dumps(nc.bbox) if nc.bbox else None)
+                                    for c_idx, nc in enumerate(rebuilt_chunks)
+                                }
+                        except Exception:
+                            rebuilt_bbox_by_idx = None
+                    for c_row in page_chunks:
                         c_row.workspace = target_ws
                         c_row.printed_page = page_data.printed_page
                         if not c_row.header or c_row.header in (old_sec_hdr, "General"):
@@ -894,14 +960,21 @@ class KruschFSClient:
                             header=c_row.header or sec_hdr,
                         )
                         if new_blocks_changed:
-                            c_text = c_row.content or ""
-                            if not c_text:
-                                p_txt = page_data.text or old_page.page_text or ""
-                                if c_row.char_start is not None and c_row.char_end is not None:
-                                    c_text = p_txt[c_row.char_start:c_row.char_end]
-                                else:
-                                    c_text = p_txt
-                            c_row.bbox = _match_quote_bbox(blocks_payload, c_text.strip() or c_text)
+                            c_idx_key = int(c_row.chunk_index or 0)
+                            if rebuilt_bbox_by_idx is not None and c_idx_key in rebuilt_bbox_by_idx:
+                                c_row.bbox = rebuilt_bbox_by_idx[c_idx_key]
+                            else:
+                                c_text = c_row.content or ""
+                                if not c_text:
+                                    p_txt = page_data.text or old_page.page_text or ""
+                                    if c_row.char_start is not None and c_row.char_end is not None:
+                                        c_text = p_txt[c_row.char_start:c_row.char_end]
+                                    else:
+                                        c_text = p_txt
+                                c_row.bbox = _union_overlapping_blocks_bbox(
+                                    blocks_payload,
+                                    c_text.strip() or c_text,
+                                )
                     for m_row in (
                         db.query(PageMemory)
                         .filter(PageMemory.file_id == fs_file.id, PageMemory.page_number == p_num)
@@ -1555,7 +1628,18 @@ class KruschFSClient:
                             )
                         else:
                             old_path_confirmed_gone = True
-                if moved_candidate is not None and not old_path_confirmed_gone and existing_by_path is not None and identity_mismatch:
+                source_confirmed_live = bool(
+                    moved_candidate is not None
+                    and seen_remote_paths is not None
+                    and moved_candidate.file_path in seen_remote_paths
+                )
+                if (
+                    moved_candidate is not None
+                    and not old_path_confirmed_gone
+                    and not source_confirmed_live
+                    and existing_by_path is not None
+                    and identity_mismatch
+                ):
                     defer_identity_reassignment = True
                 if moved_candidate is not None and old_path_confirmed_gone:
                     if (
@@ -1567,6 +1651,130 @@ class KruschFSClient:
                             or moved_candidate.privacy_level != privacy.value
                         )
                     ):
+                        if (
+                            existing_by_path is not None
+                            and not existing_by_path.is_deleted
+                            and existing_by_path.file_hash == file_hash
+                            and existing_by_path.privacy_level == privacy.value
+                        ):
+                            ws_changed = existing_by_path.workspace != target_ws
+                            existing_by_path.workspace = target_ws
+                            existing_by_path.device_id = device_id
+                            existing_by_path.inode = db_inode
+                            existing_by_path.handoff_repo = handoff_repo
+                            existing_by_path.mtime = mtime
+                            existing_by_path.atime = atime
+                            existing_by_path.size_bytes = size_bytes
+                            existing_by_path.updated_at = datetime.now(timezone.utc)
+                            if ws_changed:
+                                self._update_citations_on_rename(
+                                    db,
+                                    existing_by_path,
+                                    existing_by_path.file_name,
+                                    existing_by_path.file_name,
+                                )
+                            db.flush()
+                            dest_pages = (
+                                db.query(FSPage)
+                                .filter(FSPage.file_id == existing_by_path.id)
+                                .order_by(FSPage.page_number.asc())
+                                .all()
+                            )
+                            dest_pinned = (
+                                db.query(PageMemory)
+                                .filter(
+                                    PageMemory.file_id == existing_by_path.id,
+                                    PageMemory.auto_extracted == False,  # noqa: E712
+                                )
+                                .all()
+                            )
+                            existing_dest_keys = {
+                                (
+                                    pm.page_number,
+                                    pm.category,
+                                    pm.memory_key,
+                                    pm.memory_content,
+                                    pm.quoted_sentence,
+                                )
+                                for pm in dest_pinned
+                            }
+                            src_pinned = (
+                                db.query(PageMemory)
+                                .filter(
+                                    PageMemory.file_id == moved_candidate.id,
+                                    PageMemory.auto_extracted == False,  # noqa: E712
+                                )
+                                .all()
+                            )
+                            first_page = dest_pages[0] if dest_pages else None
+                            for src_mem in src_pinned:
+                                matched_page = None
+                                match_pos = None
+                                if src_mem.quoted_sentence:
+                                    ordered_pages = sorted(
+                                        dest_pages,
+                                        key=lambda p: (
+                                            0
+                                            if (
+                                                src_mem.anchor_page_hash
+                                                and p.page_hash == src_mem.anchor_page_hash
+                                            )
+                                            else 1,
+                                            p.page_number,
+                                        ),
+                                    )
+                                    for dp in ordered_pages:
+                                        dp_text = dp.page_text or ""
+                                        if src_mem.quoted_sentence in dp_text:
+                                            matched_page = dp
+                                            match_pos = dp_text.find(src_mem.quoted_sentence)
+                                            break
+                                target_page_num = matched_page.page_number if matched_page is not None else 1
+                                dup_sig = (
+                                    target_page_num,
+                                    src_mem.category,
+                                    src_mem.memory_key,
+                                    src_mem.memory_content,
+                                    src_mem.quoted_sentence,
+                                )
+                                if dup_sig in existing_dest_keys:
+                                    continue
+                                src_mem.file_id = existing_by_path.id
+                                src_mem.workspace = target_ws
+                                if matched_page is not None:
+                                    src_mem.page_id = matched_page.id
+                                    src_mem.page_number = matched_page.page_number
+                                    src_mem.printed_page = matched_page.printed_page
+                                    src_mem.citation = matched_page.citation
+                                    src_mem.locator = matched_page.locator
+                                    src_mem.anchor_page_hash = matched_page.page_hash
+                                    src_mem.char_start = match_pos
+                                    src_mem.char_end = match_pos + len(src_mem.quoted_sentence)
+                                    src_mem.bbox = _match_quote_bbox(
+                                        matched_page.blocks_json,
+                                        src_mem.quoted_sentence,
+                                    )
+                                    src_mem.is_drifted = False
+                                else:
+                                    src_mem.page_id = first_page.id if first_page is not None else None
+                                    src_mem.page_number = 1
+                                    if first_page is not None:
+                                        src_mem.printed_page = first_page.printed_page
+                                        src_mem.citation = first_page.citation
+                                        src_mem.locator = first_page.locator
+                                        src_mem.anchor_page_hash = first_page.page_hash
+                                    src_mem.bbox = None
+                                    src_mem.char_start = None
+                                    src_mem.char_end = None
+                                    src_mem.is_drifted = True
+                                existing_dest_keys.add(dup_sig)
+                            db.flush()
+                            self._soft_delete_file_row(db, moved_candidate, _report=None, tombstone=True)
+                            db.commit()
+                            db.refresh(existing_by_path)
+                            if _report is not None:
+                                _report.files_moved_in_place += 1
+                            return existing_by_path
                         if _report is not None:
                             _report.files_unchanged += 1
                         if existing_by_path is not None and not existing_by_path.is_deleted:
@@ -1604,7 +1812,13 @@ class KruschFSClient:
                     moved_candidate.is_deleted = False
                     moved_candidate.updated_at = datetime.now(timezone.utc)
                     self._update_citations_on_rename(db, moved_candidate, old_name, new_name)
-                    if can_fast_move:
+                    if can_fast_move or (
+                        entry.get("text_content") is None
+                        and privacy in (PrivacyLevel.STANDARD, PrivacyLevel.KEYS_ONLY)
+                        and not orig_was_deleted
+                        and moved_candidate.file_hash == file_hash
+                        and moved_candidate.privacy_level == privacy.value
+                    ):
                         db.commit()
                         db.refresh(moved_candidate)
                         if _report is not None:
@@ -1677,13 +1891,6 @@ class KruschFSClient:
                 existing_by_path is not None
                 and entry.get("text_content") is None
                 and privacy in (PrivacyLevel.STANDARD, PrivacyLevel.KEYS_ONLY)
-                and (
-                    existing_by_path.is_deleted
-                    or bool(orig_was_deleted)
-                    or existing_by_path.privacy_level != privacy.value
-                    or (identity_mismatch and existing_by_path.file_hash == file_hash)
-                    or (moved_rebound and existing_by_path.file_hash != file_hash)
-                )
             ):
                 if moved_rebound:
                     db.rollback()
@@ -1692,6 +1899,7 @@ class KruschFSClient:
                     not existing_by_path.is_deleted
                     and not orig_was_deleted
                     and existing_by_path.privacy_level == privacy.value
+                    and existing_by_path.file_hash == file_hash
                     and identity_mismatch
                     and not defer_identity_reassignment
                 ):
@@ -2769,6 +2977,8 @@ class KruschFSClient:
                     is not None
                 )
 
+            q_phrase_re = re.compile(rf"(?<!\w){re.escape(q_lower)}(?!\w)") if q_lower else None
+
             def _lexical_score(text_blob: str) -> float:
                 if not q_tokens or not text_blob:
                     return 0.0
@@ -2777,7 +2987,11 @@ class KruschFSClient:
                     return 0.0
                 blob_tokens = set(QUERY_TOKEN_RE.findall(lower_blob))
                 overlap = len(q_tokens & blob_tokens) / max(1, len(q_tokens))
-                phrase_bonus = 0.35 if q_lower in lower_blob else 0.0
+                phrase_bonus = (
+                    0.35
+                    if (q_phrase_re is not None and q_phrase_re.search(lower_blob) is not None)
+                    else 0.0
+                )
                 return overlap + phrase_bonus
 
             def _stem_overlap_score(text_blob: str) -> float:
@@ -3094,32 +3308,17 @@ class KruschFSClient:
                         chunk_entries.append((c_text, c_idx, c_cit, c_hdr, c_loc, c_start, c_end, c_bbox))
 
                     best_row = None
-                    best_key = (-1.0, 0)
+                    best_key = (-1.0, -1.0, 0)
                     for c_text, c_idx, c_cit, c_hdr, c_loc, c_start, c_end, c_bbox in chunk_entries:
-                        c_lex = _lexical_score(
-                            f"{f_obj.host_node} {f_obj.file_name} {c_hdr or ''} {c_loc or ''} {c_text}"
-                        )
-                        rank_key = (c_lex, -int(c_idx or 0))
+                        c_hay = f"{f_obj.host_node} {f_obj.file_name} {c_hdr or ''} {c_loc or ''} {c_text}"
+                        c_lex = _lexical_score(c_hay)
+                        c_stem = _stem_overlap_score(c_hay)
+                        rank_key = (c_lex, c_stem, -int(c_idx or 0))
                         if best_row is None or rank_key > best_key:
                             best_key = rank_key
                             best_row = (c_cit, c_hdr, c_loc, c_text, c_start, c_end, c_bbox)
 
-                    if best_key[0] <= 0.0:
-                        best_stem_row = None
-                        best_stem_key = (-1.0, 0)
-                        for c_text, c_idx, c_cit, c_hdr, c_loc, c_start, c_end, c_bbox in chunk_entries:
-                            c_stem = _stem_overlap_score(
-                                f"{f_obj.host_node} {f_obj.file_name} {c_hdr or ''} {c_loc or ''} {c_text}"
-                            )
-                            rank_key = (c_stem, -int(c_idx or 0))
-                            if best_stem_row is None or rank_key > best_stem_key:
-                                best_stem_key = rank_key
-                                best_stem_row = (c_cit, c_hdr, c_loc, c_text, c_start, c_end, c_bbox)
-                        if best_stem_row is not None and best_stem_key[0] > 0.0:
-                            best_row = best_stem_row
-                            best_key = best_stem_key
-
-                    if best_row is not None and best_key[0] > 0.0:
+                    if best_row is not None and (best_key[0] > 0.0 or best_key[1] > 0.0):
                         c_cit, c_hdr, c_loc, c_text, c_start, c_end, c_bbox = best_row
                         bbox_val = None
                         if c_bbox:

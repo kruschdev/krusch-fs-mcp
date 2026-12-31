@@ -1261,3 +1261,186 @@ def test_r03_overlapping_roots_no_false_exact_limit_truncation(tmp_path):
     assert len(trunc_entries) == 1
     assert trunc_res[-1]["truncated"] is True
     assert trunc_res[-1]["complete"] is False
+
+
+def test_r04_symlink_alias_roots_and_depth_helpers_skip_emitted(tmp_path):
+    def _run_scanner_no_ancestor_git(payload_obj: dict, ancestor_root: str) -> list[dict]:
+        script_code = REMOTE_SCANNER_SCRIPT_TEMPLATE.replace(
+            "__PAYLOAD_JSON_STR__", json.dumps(json.dumps(payload_obj))
+        )
+        prefix = (
+            "import os\n"
+            "_orig_exists = os.path.exists\n"
+            f"_ignore_git = os.path.join({ancestor_root!r}, '.git')\n"
+            "os.path.exists = lambda p: False if os.path.abspath(str(p)) == _ignore_git else _orig_exists(p)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", prefix + script_code], capture_output=True, text=True, check=True)
+        return [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+
+    # 1. Symlinked alias roots [/data/docs, /link/docs] emit both absolute paths
+    data_dir = tmp_path / "data"
+    docs_dir = data_dir / "docs"
+    docs_dir.mkdir(parents=True)
+    real_note = docs_dir / "note.md"
+    real_note.write_text("# Alias Note\n", encoding="utf-8")
+
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(data_dir)
+    alias_docs = link_dir / "docs"
+    alias_note = alias_docs / "note.md"
+
+    alias_res = _run_scanner_no_ancestor_git(
+        {"roots": [str(docs_dir), str(alias_docs)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    alias_entries = [r for r in alias_res if not r.get("__krusch_fs_meta__")]
+    assert sorted(e["file_path"] for e in alias_entries) == sorted([str(real_note), str(alias_note)])
+    assert alias_res[-1]["truncated"] is False
+    assert alias_res[-1]["complete"] is True
+
+    # Overlapping non-alias roots still dedup on normalized abspath
+    nested_dir = docs_dir / "sub"
+    nested_dir.mkdir()
+    nested_note = nested_dir / "deep.md"
+    nested_note.write_text("# Deep\n", encoding="utf-8")
+    overlap_res = _run_scanner_no_ancestor_git(
+        {"roots": [str(docs_dir), str(nested_dir)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    overlap_entries = [r for r in overlap_res if not r.get("__krusch_fs_meta__")]
+    assert sorted(e["file_path"] for e in overlap_entries) == sorted([str(real_note), str(nested_note)])
+    assert overlap_res[-1]["complete"] is True
+
+    # 2. _has_eligible_file_beneath skips already-emitted over-depth file
+    depth_base = tmp_path / "depth_base"
+    deep_sub = depth_base / "a"
+    deep_sub.mkdir(parents=True)
+    only_deep = deep_sub / "only_deep.md"
+    only_deep.write_text("# Only Deep\n", encoding="utf-8")
+    depth_res = _run_scanner_no_ancestor_git(
+        {"roots": [str(deep_sub), str(depth_base)], "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    depth_entries = [r for r in depth_res if not r.get("__krusch_fs_meta__")]
+    assert [e["file_path"] for e in depth_entries] == [str(only_deep)]
+    assert depth_res[-1]["truncated"] is False
+    assert depth_res[-1]["complete"] is True
+
+    # 3. _repo_has_eligible_handoff skips already-emitted repo handoff doc
+    repo_base = tmp_path / "repo_base"
+    nested_repo = repo_base / "r"
+    (nested_repo / ".git").mkdir(parents=True)
+    nested_readme = nested_repo / "README.md"
+    nested_readme.write_text("# Nested Repo\n", encoding="utf-8")
+    repo_depth_clean = _run_scanner_no_ancestor_git(
+        {"roots": [str(nested_readme), str(repo_base)], "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    assert [e["file_path"] for e in repo_depth_clean if not e.get("__krusch_fs_meta__")] == [str(nested_readme)]
+    assert repo_depth_clean[-1]["truncated"] is False
+    assert repo_depth_clean[-1]["complete"] is True
+
+    # Adding an un-emitted AGENTS.md in that repo makes truncation True again
+    (nested_repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    repo_depth_trunc = _run_scanner_no_ancestor_git(
+        {"roots": [str(nested_readme), str(repo_base)], "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    assert repo_depth_trunc[-1]["truncated"] is True
+    assert repo_depth_trunc[-1]["complete"] is False
+
+
+def test_r04_overlapping_repo_roots_preserve_handoff_repo_order_independence(tmp_path):
+    def _run_scanner_no_ancestor_git(payload_obj: dict, ancestor_root: str) -> list[dict]:
+        script_code = REMOTE_SCANNER_SCRIPT_TEMPLATE.replace(
+            "__PAYLOAD_JSON_STR__", json.dumps(json.dumps(payload_obj))
+        )
+        prefix = (
+            "import os\n"
+            "_orig_exists = os.path.exists\n"
+            f"_ignore_git = os.path.join({ancestor_root!r}, '.git')\n"
+            "os.path.exists = lambda p: False if os.path.abspath(str(p)) == _ignore_git else _orig_exists(p)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", prefix + script_code], capture_output=True, text=True, check=True)
+        return [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+
+    repo = tmp_path / "order_repo"
+    (repo / ".git").mkdir(parents=True)
+    readme = repo / "README.md"
+    readme.write_text("# Order Repo\n", encoding="utf-8")
+    agents = repo / "AGENTS.md"
+    agents.write_text("# Order Agents\n", encoding="utf-8")
+    env_file = repo / ".env"
+    env_file.write_text("TOKEN=secret123\n", encoding="utf-8")
+
+    res_file_first = _run_scanner_no_ancestor_git(
+        {"roots": [str(readme), str(agents), str(env_file), str(repo)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    res_repo_first = _run_scanner_no_ancestor_git(
+        {"roots": [str(repo), str(readme), str(agents), str(env_file)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    map_file_first = {e["file_path"]: e["handoff_repo"] for e in res_file_first if not e.get("__krusch_fs_meta__")}
+    map_repo_first = {e["file_path"]: e["handoff_repo"] for e in res_repo_first if not e.get("__krusch_fs_meta__")}
+    assert map_file_first == map_repo_first == {
+        str(readme): "order_repo",
+        str(agents): "order_repo",
+        str(env_file): None,
+    }
+
+    # Non-repo README.md still emits handoff_repo=None
+    plain_dir = tmp_path / "plain_dir"
+    plain_dir.mkdir()
+    plain_readme = plain_dir / "README.md"
+    plain_readme.write_text("# Plain\n", encoding="utf-8")
+    plain_res = _run_scanner_no_ancestor_git(
+        {"roots": [str(plain_readme)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    assert plain_res[0]["handoff_repo"] is None
+
+
+def test_r04_inline_url_regex_stops_at_query_and_fragment(tmp_path):
+    from krusch_fs.shield import redact_secret_tokens, scan_for_secret_leak
+
+    env_p = tmp_path / ".env.r04"
+    env_p.write_text(
+        "# Doc http://docs.example:80?q=@me\n"
+        "# Doc http://docs.example:80#section@me\n"
+        "# URL https://user:demo@example.invalid\n"
+        "# URL https://user:sample:phrase@example.invalid\n"
+        "APP_KEY=secretval\n",
+        encoding="utf-8",
+    )
+    local_res, _ = redact_env_content_to_pages(str(env_p), ".env.r04", "h-env-r04")
+    local_txt = local_res.pages[0].text
+    rem_scan = _run_remote_scanner(
+        {"roots": [str(env_p)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True}
+    )
+    remote_txt = rem_scan[0]["text_content"]
+
+    assert local_txt == remote_txt
+    assert "# Doc http://docs.example:80?q=@me" in local_txt
+    assert "# Doc http://docs.example:80#section@me" in local_txt
+    assert "demo" not in local_txt
+    assert "sample:phrase" not in local_txt
+    assert "secretval" not in local_txt
+    assert local_txt.count("# [REDACTED_COMMENT]") == 2
+    assert "APP_KEY=[REDACTED]" in local_txt
+
+    for benign in (
+        "http://docs.example:80?q=@me",
+        "http://docs.example:80#section@me",
+    ):
+        assert scan_for_secret_leak(benign) is None
+        assert redact_secret_tokens(benign) == benign
+
+    for raw in (
+        "https://user:demo@example.invalid",
+        "https://user:sample:phrase@example.invalid",
+    ):
+        assert scan_for_secret_leak(raw) == "Inline URL password"
+        cleaned = redact_secret_tokens(raw)
+        assert cleaned == "https://user:[REDACTED]@example.invalid"
+        assert scan_for_secret_leak(cleaned) is None
