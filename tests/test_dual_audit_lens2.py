@@ -3627,7 +3627,7 @@ def test_r06_anchor_preservation_dup_auto_cleanup_handoff_clear_and_bbox_spans(f
         assert drifted_mem.is_drifted is True
         assert drifted_mem.anchor_page_hash == orig_src_p2_hash
         # Sparse pages [1, 3] with src page_number=2 -> nearest is 1 (tie broken by lower page_number)
-        assert drifted_mem.page_number in (1, 3)
+        assert drifted_mem.page_number == 1
     finally:
         db.close()
 
@@ -3642,3 +3642,83 @@ def test_r06_anchor_preservation_dup_auto_cleanup_handoff_clear_and_bbox_spans(f
     )
     assert cleared.handoff_repo is None
     assert cleared.workspace == "user_docs"
+
+
+def test_r07_bbox_lookbehind_overlapping_uniqueness_and_sparse_nontie(fs_client):
+    import json
+    from krusch_fs.client import _union_overlapping_blocks_bbox
+    from krusch_fs.store import FSFile, FSPage, PageMemory
+
+    client, _, _ = fs_client
+
+    # 1. Left word-boundary preservation after cursor advance (no string slicing)
+    order_blocks = json.dumps([
+        {"text": "Order", "bbox": [10, 10, 50, 10]},
+        {"text": "ID", "bbox": [10, 40, 50, 10]},
+    ])
+    assert json.loads(
+        _union_overlapping_blocks_bbox(order_blocks, "ID", page_text="OrderID\nID", char_start=8, char_end=10)
+    ) == [10.0, 40.0, 50.0, 10.0]
+
+    ms_text = "1000ms budget, cap 5 ms"
+    ms_blocks = json.dumps([
+        {"text": "1000", "bbox": [0, 0, 30, 10]},
+        {"text": "ms", "bbox": [200, 10, 20, 10]},
+    ])
+    assert json.loads(
+        _union_overlapping_blocks_bbox(ms_blocks, "5 ms", page_text=ms_text, char_start=19, char_end=23)
+    ) == [200.0, 10.0, 20.0, 10.0]
+    assert json.loads(
+        _union_overlapping_blocks_bbox(ms_blocks, "1000ms", page_text=ms_text, char_start=0, char_end=6)
+    ) == [0.0, 0.0, 30.0, 10.0]
+
+    # 2. Overlapping out-of-order uniqueness rejection (search second occurrence from alt_pos + 1)
+    zero_blocks = json.dumps([
+        {"text": "Total", "bbox": [10, 10, 50, 10]},
+        {"text": "0 0", "bbox": [10, 40, 50, 10]},
+    ])
+    assert _union_overlapping_blocks_bbox(zero_blocks, "0", page_text="0 0 0\nTotal", char_start=0, char_end=1) is None
+
+    aaa_blocks = json.dumps([
+        {"text": "a a a", "bbox": [0, 0, 50, 10]},
+        {"text": "a a", "bbox": [10, 80, 20, 10]},
+    ])
+    assert json.loads(
+        _union_overlapping_blocks_bbox(aaa_blocks, "a a a", page_text="a a a", char_start=0, char_end=5)
+    ) == [0.0, 0.0, 50.0, 10.0]
+
+    # 3. Sparse destination non-tie nearest-page drift clamping: [1, 4] with src page 3 -> 4 (not fallback 1)
+    src_t = "# S1\nP1.\n\n# S2\nP2.\n\n# S3\nMissing quote on page three.\n"
+    dst_t = "# D1\nDst one.\n\n# D4\nDst four.\n"
+    client.index_remote_entry("r07-nt", {"file_path": "/r07/src.md", "device_id": "1", "inode": 30, "size_bytes": len(src_t), "mtime": 1.0, "atime": 1.0, "privacy_level": "standard", "file_hash": "h7s", "unchanged": False, "text_content": src_t})
+    client.index_remote_entry("r07-nt", {"file_path": "/r07/dst.md", "device_id": "1", "inode": 40, "size_bytes": len(dst_t), "mtime": 1.0, "atime": 1.0, "privacy_level": "standard", "file_hash": "h7d", "unchanged": False, "text_content": dst_t})
+    client.remember_on_page("/r07/src.md", 3, "Only on src p3", "Missing quote on page three.", host_node="r07-nt")
+
+    db = client.SessionLocal()
+    try:
+        src_f = db.query(FSFile).filter(FSFile.host_node == "r07-nt", FSFile.file_path == "/r07/src.md").one()
+        dst_f = db.query(FSFile).filter(FSFile.host_node == "r07-nt", FSFile.file_path == "/r07/dst.md").one()
+        orig_src_p3_hash = db.query(PageMemory).filter(PageMemory.file_id == src_f.id, PageMemory.page_number == 3).one().anchor_page_hash
+        dst_p2 = db.query(FSPage).filter(FSPage.file_id == dst_f.id, FSPage.page_number == 2).one()
+        dst_p2.page_number = 4
+        db.commit()
+    finally:
+        db.close()
+
+    client.index_remote_entry(
+        "r07-nt",
+        {"file_path": "/r07/dst.md", "device_id": "1", "inode": 30, "size_bytes": len(dst_t), "mtime": 5.0, "atime": 5.0, "privacy_level": "standard", "file_hash": "h7d", "unchanged": True, "text_content": None},
+        seen_remote_paths={"/r07/dst.md"},
+        observed_remote_paths={"/r07/dst.md"},
+        scanned_roots=["/r07"],
+        resolved_roots={"/r07": "/r07"},
+    )
+    db = client.SessionLocal()
+    try:
+        dst_f = db.query(FSFile).filter(FSFile.host_node == "r07-nt", FSFile.file_path == "/r07/dst.md").one()
+        drifted_mem = db.query(PageMemory).filter(PageMemory.file_id == dst_f.id, PageMemory.memory_content == "Only on src p3").one()
+        assert drifted_mem.is_drifted is True
+        assert drifted_mem.anchor_page_hash == orig_src_p3_hash
+        assert drifted_mem.page_number == 4
+    finally:
+        db.close()

@@ -312,9 +312,9 @@ def _union_overlapping_blocks_bbox(
             norm_pat = r"\s+".join(map(re.escape, words))
             if len(words) == 1 and len(words[0]) <= 3 and re.fullmatch(r"\w+", words[0]):
                 norm_pat = rf"(?<!\w){norm_pat}(?!\w)"
-            m = re.search(norm_pat, page_text[start_at:])
+            m = re.compile(norm_pat).search(page_text, start_at)
             if m is not None:
-                return (start_at + m.start(), start_at + m.end())
+                return (m.start(), m.end())
             return (-1, -1)
 
         for b in blocks:
@@ -329,7 +329,7 @@ def _union_overlapping_blocks_bbox(
                 # Out-of-order block fallback: accept only if unique across page_text
                 alt_pos, alt_end = _find_block_span(b_text, 0)
                 if alt_pos >= 0:
-                    second_pos, _ = _find_block_span(b_text, alt_end)
+                    second_pos, _ = _find_block_span(b_text, alt_pos + 1)
                     if second_pos < 0:
                         pos, end_pos = alt_pos, alt_end
                 if pos < 0:
