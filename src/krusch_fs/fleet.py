@@ -534,7 +534,7 @@ def _is_unchanged(fpath, fhash, priv):
     return True
 
 def _repo_has_eligible_handoff(repo_dir, errors_list):
-    repo_key = os.path.realpath(repo_dir)
+    repo_key = os.path.abspath(repo_dir)
     if repo_key in emitted_repos:
         return False
     for doc in ("README.md", "AGENTS.md"):
@@ -625,7 +625,7 @@ def _has_eligible_file_beneath(start_dirs, errors_list):
 
 def _emit_git_handoff(repo_dir, errors_list):
     global emitted, file_budget_exhausted
-    repo_key = os.path.realpath(repo_dir)
+    repo_key = os.path.abspath(repo_dir)
     if repo_key in emitted_repos:
         return
     emitted_repos.add(repo_key)
@@ -748,6 +748,7 @@ resolved_roots = {}
 seen_abs_roots = set()
 emitted_repos = set()
 emitted_paths = set()
+pending_depth_dirs = []
 
 for raw_r in roots:
     if file_budget_exhausted:
@@ -846,10 +847,8 @@ for raw_r in roots:
             and not should_ignore_path(os.path.realpath(os.path.join(cur_dir, d)))
         ]
         if cur_depth >= max_depth:
-            if eligible_dirs and _has_eligible_file_beneath(
-                [os.path.join(cur_dir, d) for d in eligible_dirs], errors
-            ):
-                depth_truncated = True
+            if eligible_dirs:
+                pending_depth_dirs.extend(os.path.join(cur_dir, d) for d in eligible_dirs)
             dirnames[:] = []
         else:
             dirnames[:] = eligible_dirs
@@ -901,6 +900,10 @@ for raw_r in roots:
             except (OSError, ValueError, UnicodeError) as exc:
                 errors.append(f"file:{abs_fpath}:{exc}")
                 continue
+
+if not file_budget_exhausted and pending_depth_dirs:
+    if _has_eligible_file_beneath(pending_depth_dirs, errors):
+        depth_truncated = True
 
 truncated = depth_truncated or file_budget_exhausted
 if emit_meta:

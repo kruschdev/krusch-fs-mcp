@@ -1444,3 +1444,147 @@ def test_r04_inline_url_regex_stops_at_query_and_fragment(tmp_path):
         cleaned = redact_secret_tokens(raw)
         assert cleaned == "https://user:[REDACTED]@example.invalid"
         assert scan_for_secret_leak(cleaned) is None
+
+
+def test_r05_symlink_alias_repos_and_order_independent_depth_truncation(tmp_path):
+    def _run_scanner_no_ancestor_git(payload_obj: dict, ancestor_root: str) -> list[dict]:
+        script_code = REMOTE_SCANNER_SCRIPT_TEMPLATE.replace(
+            "__PAYLOAD_JSON_STR__", json.dumps(json.dumps(payload_obj))
+        )
+        prefix = (
+            "import os\n"
+            "_orig_exists = os.path.exists\n"
+            f"_ignore_git = os.path.join({ancestor_root!r}, '.git')\n"
+            "os.path.exists = lambda p: False if os.path.abspath(str(p)) == _ignore_git else _orig_exists(p)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", prefix + script_code], capture_output=True, text=True, check=True)
+        return [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+
+    # 1. Symlinked alias git repo roots emit both normalized absolute paths
+    data_dir = tmp_path / "data"
+    real_repo = data_dir / "repo"
+    (real_repo / ".git").mkdir(parents=True)
+    real_readme = real_repo / "README.md"
+    real_readme.write_text("# Alias Repo\n", encoding="utf-8")
+    real_sub = real_repo / "sub"
+    real_sub.mkdir()
+
+    link = tmp_path / "link"
+    link.symlink_to(data_dir)
+    alias_repo = link / "repo"
+    alias_readme = alias_repo / "README.md"
+
+    alias_res = _run_scanner_no_ancestor_git(
+        {"roots": [str(real_repo), str(alias_repo)], "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    alias_entries = [r for r in alias_res if not r.get("__krusch_fs_meta__")]
+    assert sorted(e["file_path"] for e in alias_entries) == sorted([str(real_readme), str(alias_readme)])
+    assert all(e["handoff_repo"] == "repo" for e in alias_entries)
+    assert alias_res[-1]["truncated"] is False
+    assert alias_res[-1]["complete"] is True
+
+    # [real_repo, link] at max_depth=0 skips symlink root cleanly
+    link_root_res = _run_scanner_no_ancestor_git(
+        {"roots": [str(real_repo), str(link)], "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    link_root_entries = [r for r in link_root_res if not r.get("__krusch_fs_meta__")]
+    assert [e["file_path"] for e in link_root_entries] == [str(real_readme)]
+    assert link_root_res[-1]["truncated"] is False
+    assert link_root_res[-1]["complete"] is True
+
+    # Emitting alias_repo does NOT suppress depth-truncation check for real_repo beneath data_dir
+    for roots in ([str(alias_repo), str(data_dir)], [str(data_dir), str(alias_repo)]):
+        alias_depth_res = _run_scanner_no_ancestor_git(
+            {"roots": roots, "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+            "/tmp",
+        )
+        alias_depth_entries = [r for r in alias_depth_res if not r.get("__krusch_fs_meta__")]
+        assert [e["file_path"] for e in alias_depth_entries] == [str(alias_readme)]
+        assert alias_depth_res[-1]["truncated"] is True
+        assert alias_depth_res[-1]["complete"] is False
+
+    # Non-alias overlapping repo roots still dedup via normalized abspath
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    dotdot_repo = str(other_dir / ".." / "data" / "repo")
+    dedup_res = _run_scanner_no_ancestor_git(
+        {"roots": [str(real_repo), str(real_sub), dotdot_repo], "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+        "/tmp",
+    )
+    dedup_entries = [r for r in dedup_res if not r.get("__krusch_fs_meta__")]
+    assert [e["file_path"] for e in dedup_entries] == [str(real_readme)]
+    assert dedup_res[-1]["truncated"] is False
+    assert dedup_res[-1]["complete"] is True
+
+    # 2. Depth truncation is root-order independent for plain files
+    plain_data = tmp_path / "plain_data"
+    deep = plain_data / "a" / "b" / "c" / "d"
+    deep.mkdir(parents=True)
+    only_deep = deep / "n.md"
+    only_deep.write_text("# Deep Only\n", encoding="utf-8")
+
+    for roots in ([str(plain_data), str(deep)], [str(deep), str(plain_data)]):
+        res = _run_scanner_no_ancestor_git(
+            {"roots": roots, "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+            "/tmp",
+        )
+        entries = [r for r in res if not r.get("__krusch_fs_meta__")]
+        assert [e["file_path"] for e in entries] == [str(only_deep)]
+        assert res[-1]["truncated"] is False
+        assert res[-1]["complete"] is True
+
+    # Adding an un-emitted file beneath max_depth triggers truncation in both orders
+    (plain_data / "a" / "b" / "other.md").write_text("# Other\n", encoding="utf-8")
+    for roots in ([str(plain_data), str(deep)], [str(deep), str(plain_data)]):
+        res = _run_scanner_no_ancestor_git(
+            {"roots": roots, "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+            "/tmp",
+        )
+        entries = [r for r in res if not r.get("__krusch_fs_meta__")]
+        assert [e["file_path"] for e in entries] == [str(only_deep)]
+        assert res[-1]["truncated"] is True
+        assert res[-1]["complete"] is False
+
+    # 3. Depth truncation is root-order independent for git handoff docs
+    repo_base = tmp_path / "git_depth_base"
+    nested_repo = repo_base / "r"
+    (nested_repo / ".git").mkdir(parents=True)
+    nested_readme = nested_repo / "README.md"
+    nested_readme.write_text("# Nested\n", encoding="utf-8")
+
+    for roots in (
+        [str(repo_base), str(nested_readme)],
+        [str(nested_readme), str(repo_base)],
+        [str(repo_base), str(nested_repo)],
+        [str(nested_repo), str(repo_base)],
+    ):
+        res = _run_scanner_no_ancestor_git(
+            {"roots": roots, "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+            "/tmp",
+        )
+        entries = [r for r in res if not r.get("__krusch_fs_meta__")]
+        assert [e["file_path"] for e in entries] == [str(nested_readme)]
+        assert res[-1]["truncated"] is False
+        assert res[-1]["complete"] is True
+
+    nested_agents = nested_repo / "AGENTS.md"
+    nested_agents.write_text("# Agents\n", encoding="utf-8")
+    for roots in ([str(repo_base), str(nested_readme)], [str(nested_readme), str(repo_base)]):
+        res = _run_scanner_no_ancestor_git(
+            {"roots": roots, "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+            "/tmp",
+        )
+        assert res[-1]["truncated"] is True
+        assert res[-1]["complete"] is False
+
+    for roots in ([str(repo_base), str(nested_repo)], [str(nested_repo), str(repo_base)]):
+        res = _run_scanner_no_ancestor_git(
+            {"roots": roots, "known_hashes": {}, "max_depth": 0, "max_files": 10, "emit_meta": True},
+            "/tmp",
+        )
+        entries = [r for r in res if not r.get("__krusch_fs_meta__")]
+        assert sorted(e["file_path"] for e in entries) == sorted([str(nested_readme), str(nested_agents)])
+        assert res[-1]["truncated"] is False
+        assert res[-1]["complete"] is True

@@ -3090,7 +3090,7 @@ def test_r04_same_page_hash_multiblock_chunk_bbox_union_parity(fs_client):
                 existing_by_path=f1,
             )
         c3 = db.query(FSChunk).filter(FSChunk.file_id == f1.id).first()
-        assert json.loads(c3.bbox) == [1.0, 2.0, 99.0, 30.0]
+        assert json.loads(c3.bbox) == [1.0, 2.0, 103.0, 40.0]
     finally:
         db.close()
 
@@ -3165,3 +3165,383 @@ def test_r04_negated_glob_class_leading_hyphen(fs_client):
         )
     matched = {h.file_path for h in client.locate(pattern="/etc/file[!-a].cfg", host_node="remote-hyp")}
     assert matched == {"/etc/fileb.cfg", "/etc/file5.cfg", "/etc/fileZ.cfg"}
+
+
+def test_r05_resurrected_hardlink_scan_order_independence(fs_client):
+    from krusch_fs.store import FSFile, PageMemory
+
+    client, _, _ = fs_client
+    text = "# Shared\nShared hardlink body.\n"
+    a_entry = {
+        "file_path": "/srv/hl/a.md",
+        "device_id": "10",
+        "inode": 11,
+        "size_bytes": len(text),
+        "mtime": 1700000001.0,
+        "atime": 1700000001.0,
+        "privacy_level": "standard",
+        "file_hash": "h_shared_hl",
+        "unchanged": False,
+        "text_content": text,
+    }
+    b_entry = {
+        "file_path": "/srv/hl/b.md",
+        "device_id": "10",
+        "inode": 22,
+        "size_bytes": len(text),
+        "mtime": 1700000002.0,
+        "atime": 1700000002.0,
+        "privacy_level": "standard",
+        "file_hash": "h_shared_hl",
+        "unchanged": False,
+        "text_content": text,
+    }
+    client.index_remote_entry("remote-r05-hl", a_entry)
+    client.index_remote_entry("remote-r05-hl", b_entry)
+    client.remember_on_page("/srv/hl/a.md", 1, "Pin on A", "Shared hardlink body.", host_node="remote-r05-hl")
+    client.remember_on_page("/srv/hl/b.md", 1, "Pin on B", "Shared hardlink body.", host_node="remote-r05-hl")
+
+    # Soft-delete A
+    db = client.SessionLocal()
+    try:
+        row_a = db.query(FSFile).filter(FSFile.host_node == "remote-r05-hl", FSFile.file_path == "/srv/hl/a.md").one()
+        client._soft_delete_file_row(db, row_a)
+    finally:
+        db.close()
+
+    # Complete scan reports BOTH A and B sharing inode 11, processing metadata-only B BEFORE A
+    seen = {"/srv/hl/a.md", "/srv/hl/b.md"}
+    client.index_remote_entry(
+        "remote-r05-hl",
+        {
+            "file_path": "/srv/hl/b.md",
+            "device_id": "10",
+            "inode": 11,
+            "size_bytes": len(text),
+            "mtime": 1700000010.0,
+            "atime": 1700000010.0,
+            "privacy_level": "standard",
+            "file_hash": "h_shared_hl",
+            "unchanged": True,
+            "text_content": None,
+        },
+        seen_remote_paths=seen,
+        scanned_roots=["/srv/hl"],
+        resolved_roots={"/srv/hl": "/srv/hl"},
+    )
+    client.index_remote_entry(
+        "remote-r05-hl",
+        {
+            "file_path": "/srv/hl/a.md",
+            "device_id": "10",
+            "inode": 11,
+            "size_bytes": len(text),
+            "mtime": 1700000010.0,
+            "atime": 1700000010.0,
+            "privacy_level": "standard",
+            "file_hash": "h_shared_hl",
+            "unchanged": False,
+            "text_content": text,
+        },
+        seen_remote_paths=seen,
+        scanned_roots=["/srv/hl"],
+        resolved_roots={"/srv/hl": "/srv/hl"},
+    )
+
+    db = client.SessionLocal()
+    try:
+        rows = (
+            db.query(FSFile)
+            .filter(FSFile.host_node == "remote-r05-hl", FSFile.is_deleted == False)  # noqa: E712
+            .order_by(FSFile.file_path.asc())
+            .all()
+        )
+        assert [(r.file_path, r.inode) for r in rows] == [("/srv/hl/a.md", 11), ("/srv/hl/b.md", 11)]
+        mems_by_path = {
+            r.file_path: [
+                m.memory_content
+                for m in db.query(PageMemory).filter(PageMemory.file_id == r.id, PageMemory.auto_extracted == False).all()  # noqa: E712
+            ]
+            for r in rows
+        }
+        assert mems_by_path["/srv/hl/a.md"] == ["Pin on A"]
+        assert mems_by_path["/srv/hl/b.md"] == ["Pin on B"]
+    finally:
+        db.close()
+
+
+def test_r05_collision_reconciliation_page_anchors_autodedup_and_drift_counter(fs_client):
+    from krusch_fs.models import SyncReport
+    from krusch_fs.store import FSFile, PageMemory
+
+    client, _, _ = fs_client
+    src_text = (
+        "# One\nRepeated quote.\n\n"
+        "# Two\nRepeated quote.\n\n"
+        "# Three\nMissing on destination.\n"
+    )
+    dst_text = (
+        "# First\nRepeated quote.\n\n"
+        "# Second\nRepeated quote.\n\n"
+        "# Third\nDifferent body.\n"
+    )
+    client.index_remote_entry(
+        "remote-r05-col",
+        {
+            "file_path": "/srv/col/src.md",
+            "device_id": "1",
+            "inode": 100,
+            "size_bytes": len(src_text),
+            "mtime": 10.0,
+            "atime": 10.0,
+            "privacy_level": "standard",
+            "file_hash": "h_src",
+            "unchanged": False,
+            "text_content": src_text,
+        },
+    )
+    client.index_remote_entry(
+        "remote-r05-col",
+        {
+            "file_path": "/srv/col/dst.md",
+            "device_id": "1",
+            "inode": 200,
+            "size_bytes": len(dst_text),
+            "mtime": 10.0,
+            "atime": 10.0,
+            "privacy_level": "standard",
+            "file_hash": "h_dst",
+            "unchanged": False,
+            "text_content": dst_text,
+        },
+    )
+    client.remember_on_page("/srv/col/src.md", 1, "Repeated note", "Repeated quote.", host_node="remote-r05-col")
+    client.remember_on_page("/srv/col/src.md", 2, "Repeated note", "Repeated quote.", host_node="remote-r05-col")
+    client.remember_on_page("/srv/col/src.md", 3, "Missing note", "Missing on destination.", host_node="remote-r05-col")
+
+    # Add matching auto_extracted slot on destination page 1 to verify pinned-over-automatic dedup
+    db = client.SessionLocal()
+    try:
+        dst_row = db.query(FSFile).filter(FSFile.host_node == "remote-r05-col", FSFile.file_path == "/srv/col/dst.md").one()
+        from krusch_fs.store import FSPage
+        dst_p1 = db.query(FSPage).filter(FSPage.file_id == dst_row.id, FSPage.page_number == 1).one()
+        db.add(
+            PageMemory(
+                file_id=dst_row.id,
+                page_id=dst_p1.id,
+                workspace="user_docs",
+                page_number=1,
+                category="fact",
+                memory_key=None,
+                memory_content="Repeated note",
+                quoted_sentence="Repeated quote.",
+                citation="dst.md p.1",
+                anchor_page_hash="h_auto",
+                is_drifted=False,
+                auto_extracted=True,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    rep = SyncReport(host_node="remote-r05-col", scanned_paths=["/srv/col"])
+    client.index_remote_entry(
+        "remote-r05-col",
+        {
+            "file_path": "/srv/col/dst.md",
+            "device_id": "1",
+            "inode": 100,
+            "size_bytes": len(dst_text),
+            "mtime": 20.0,
+            "atime": 20.0,
+            "privacy_level": "standard",
+            "file_hash": "h_dst",
+            "unchanged": True,
+            "text_content": None,
+        },
+        seen_remote_paths={"/srv/col/dst.md"},
+        scanned_roots=["/srv/col"],
+        resolved_roots={"/srv/col": "/srv/col"},
+        _report=rep,
+    )
+    assert rep.memories_flagged_drifted == 1
+
+    db = client.SessionLocal()
+    try:
+        dst_row = db.query(FSFile).filter(FSFile.host_node == "remote-r05-col", FSFile.file_path == "/srv/col/dst.md").one()
+        dst_mems = db.query(PageMemory).filter(PageMemory.file_id == dst_row.id).order_by(PageMemory.page_number.asc()).all()
+        assert [(m.page_number, m.memory_content, m.is_drifted, m.auto_extracted) for m in dst_mems] == [
+            (1, "Repeated note", False, False),
+            (2, "Repeated note", False, False),
+            (3, "Missing note", True, False),
+        ]
+    finally:
+        db.close()
+
+
+def test_r05_placeholder_guard_refreshes_compatible_metadata_on_force(fs_client):
+    from krusch_fs.store import FSPage
+
+    client, _, _ = fs_client
+    text = "# Service\nReal body content stays intact.\n"
+    client.index_remote_entry(
+        "remote-r05-meta",
+        {
+            "file_path": "/srv/meta/README.md",
+            "device_id": "1",
+            "inode": 300,
+            "size_bytes": len(text),
+            "mtime": 10.0,
+            "atime": 10.0,
+            "privacy_level": "standard",
+            "file_hash": "h_meta_1",
+            "handoff_repo": None,
+            "unchanged": False,
+            "text_content": text,
+        },
+    )
+    updated = client.index_remote_entry(
+        "remote-r05-meta",
+        {
+            "file_path": "/srv/meta/README.md",
+            "device_id": "1",
+            "inode": 300,
+            "size_bytes": len(text),
+            "mtime": 99.0,
+            "atime": 99.0,
+            "privacy_level": "standard",
+            "file_hash": "h_meta_1",
+            "handoff_repo": "repo-x",
+            "unchanged": False,
+            "text_content": None,
+        },
+        force=True,
+    )
+    assert updated.handoff_repo == "repo-x"
+    assert updated.mtime == 99.0
+    db = client.SessionLocal()
+    try:
+        pg = db.query(FSPage).filter(FSPage.file_id == updated.id, FSPage.page_number == 1).one()
+        assert "Real body content stays intact." in (pg.page_text or "")
+        assert not (pg.page_text or "").startswith("[STANDARD]")
+    finally:
+        db.close()
+
+
+def test_r05_union_overlapping_blocks_bbox_xywh_and_char_intervals():
+    import json
+    from krusch_fs.client import _union_overlapping_blocks_bbox
+
+    # Disjoint [left, top, width, height] boxes where left + width > max(width)
+    blocks_disjoint = json.dumps([
+        {"text": "Alpha block", "bbox": [10, 20, 50, 15]},
+        {"text": "Beta block", "bbox": [120, 200, 30, 15]},
+    ])
+    res_disjoint = json.loads(_union_overlapping_blocks_bbox(blocks_disjoint, "Alpha block Beta block"))
+    assert res_disjoint == [10.0, 20.0, 140.0, 195.0]
+
+    # Partial overlap via character intervals
+    page_text = "First part ends\nsecond part begins\nRepeated line\nRepeated line"
+    blocks_partial = json.dumps([
+        {"text": "First part ends", "bbox": [10, 10, 40, 10]},
+        {"text": "second part begins", "bbox": [10, 25, 60, 10]},
+        {"text": "Repeated line", "bbox": [10, 40, 50, 10]},
+        {"text": "Repeated line", "bbox": [10, 80, 50, 10]},
+    ])
+    c_start = page_text.index("part ends")
+    c_end = page_text.index(" begins")
+    res_partial = json.loads(
+        _union_overlapping_blocks_bbox(
+            blocks_partial,
+            page_text[c_start:c_end],
+            page_text=page_text,
+            char_start=c_start,
+            char_end=c_end,
+        )
+    )
+    assert res_partial == [10.0, 10.0, 60.0, 25.0]
+
+    # Repeated block text outside interval is excluded
+    r_start = page_text.rindex("Repeated line")
+    r_end = r_start + len("Repeated line")
+    res_rep = json.loads(
+        _union_overlapping_blocks_bbox(
+            blocks_partial,
+            page_text[r_start:r_end],
+            page_text=page_text,
+            char_start=r_start,
+            char_end=r_end,
+        )
+    )
+    assert res_rep == [10.0, 80.0, 50.0, 10.0]
+
+
+def test_r05_primary_vs_soft_stem_and_sentence_final_punctuation(fs_client, monkeypatch):
+    from krusch_fs.client import _primary_stem_token, _simple_stem_token
+
+    assert _primary_stem_token("planning") == "plan"
+    assert _primary_stem_token("plans") == "plan"
+    assert _primary_stem_token("plane") == "plane"
+    assert _simple_stem_token("updating") == "updat"
+    assert _simple_stem_token("updates") == "updat"
+    assert _simple_stem_token("updated") == "updat"
+
+    client, _, _ = fs_client
+    monkeypatch.setattr(client, "_embed", lambda *a, **kw: None)
+
+    plane_doc = (
+        "# Schedule\n"
+        + ("Neutral filler words about logistics and routing. " * 42)
+        + "\nThe plane arrives late.\n"
+        + ("More neutral background prose about office operations. " * 42)
+        + "\nThe team plans work.\n"
+    )
+    audit_doc = (
+        "# Notes\n"
+        + ("Auditorium seating chart details here. " * 45)
+        + "\nQuarterly security audits.\n"
+    )
+    client.index_remote_entry(
+        "remote-r05-stem",
+        {
+            "file_path": "/srv/stem/plane_vs_plans.md",
+            "device_id": "1",
+            "inode": 401,
+            "size_bytes": len(plane_doc),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "h_plane_plans",
+            "unchanged": False,
+            "text_content": plane_doc,
+        },
+    )
+    client.index_remote_entry(
+        "remote-r05-stem",
+        {
+            "file_path": "/srv/stem/audit_punct.md",
+            "device_id": "1",
+            "inode": 402,
+            "size_bytes": len(audit_doc),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "h_audit_punct",
+            "unchanged": False,
+            "text_content": audit_doc,
+        },
+    )
+
+    plan_hits = client.search("planning", host_node="remote-r05-stem", include_memories=False)
+    assert plan_hits
+    assert plan_hits[0].char_start is not None and plan_hits[0].char_start > 3000
+    assert plan_hits[0].char_end is not None and plan_hits[0].char_end >= len(plane_doc) - 10
+    p_view = client.read_page("/srv/stem/plane_vs_plans.md", 1, host_node="remote-r05-stem")
+    assert "the team plans" in p_view.text[plan_hits[0].char_start : plan_hits[0].char_end].lower()
+
+    audit_hits = client.search("audit", host_node="remote-r05-stem", include_memories=False)
+    assert audit_hits
+    assert audit_hits[0].char_start is not None
+    a_view = client.read_page("/srv/stem/audit_punct.md", 1, host_node="remote-r05-stem")
+    assert "security audits" in a_view.text[audit_hits[0].char_start : audit_hits[0].char_end].lower()
