@@ -154,8 +154,14 @@ def _sanitize_mcp_error_message(err: Union[Exception, str]) -> str:
     protected = sanitized.replace("[REDACTED]", sentinel)
     shield_redacted = redact_secret_tokens(protected)
     sanitized = shield_redacted.replace("[REDACTED]", "<redacted-secret>").replace(sentinel, "[REDACTED]")
+    _path_roots = r"(?:home|mnt|var|tmp|etc|root|opt|srv|usr|run|Users)"
     sanitized = re.sub(
-        r"/(?:home|mnt|var|tmp|etc|root|opt|srv|usr|run|Users)/(?:[^\n\r'\"()]|\([^()\n\r'\"]*\))+?(?=(?::\s|['\"\)\n\r]|$))",
+        rf"(['\"])/{_path_roots}/[^\n\r]*?\1",
+        r"\1<redacted-path>\1",
+        sanitized,
+    )
+    sanitized = re.sub(
+        rf"/{_path_roots}/(?:[^\n\r'\"()]|\([^()\n\r'\"]*\))+?(?=(?::\s|['\"\)\n\r]|$))",
         "<redacted-path>",
         sanitized,
     )

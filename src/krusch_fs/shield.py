@@ -297,6 +297,34 @@ def _ends_with_unescaped_backslash(line: str) -> bool:
     return (count % 2) == 1
 
 
+def _consume_word_tail(scan_rhs: str, pos: int, n: int) -> Tuple[int, Optional[str]]:
+    j = pos
+    unclosed_quote: Optional[str] = None
+    while j < n and not scan_rhs[j].isspace():
+        if scan_rhs[j] == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if scan_rhs[j] in ('"', "'"):
+            quote = scan_rhs[j]
+            j += 1
+            closed = False
+            while j < n:
+                if scan_rhs[j] == "\\":
+                    j += 2
+                    continue
+                if scan_rhs[j] == quote:
+                    closed = True
+                    j += 1
+                    break
+                j += 1
+            if not closed:
+                unclosed_quote = quote
+                break
+            continue
+        j += 1
+    return j, unclosed_quote
+
+
 def _redact_systemd_env_rhs(rhs: str, open_quote: Optional[str] = None) -> Tuple[str, bool, Optional[str]]:
     """Redact KEY=value entries on a systemd Environment= RHS, tracking open quotes across continuations."""
     cont_suffix = ""
@@ -312,16 +340,18 @@ def _redact_systemd_env_rhs(rhs: str, open_quote: Optional[str] = None) -> Tuple
         found_key = True
         j = 0
         while j < n:
-            if open_quote == '"' and scan_rhs[j] == "\\":
+            if scan_rhs[j] == "\\":
                 j += 2
                 continue
             if scan_rhs[j] == open_quote:
                 break
             j += 1
         if j < n and scan_rhs[j] == open_quote:
-            out.append(f"[REDACTED]{open_quote}")
-            open_quote = None
-            i = j + 1
+            closed_q = open_quote
+            next_pos, unclosed_q = _consume_word_tail(scan_rhs, j + 1, n)
+            out.append(f"[REDACTED]{closed_q}{unclosed_q or ''}")
+            open_quote = unclosed_q
+            i = next_pos
         else:
             out.append("[REDACTED]")
             return "".join(out) + cont_suffix, found_key, open_quote
@@ -335,7 +365,7 @@ def _redact_systemd_env_rhs(rhs: str, open_quote: Optional[str] = None) -> Tuple
             quote = ch
             j = i + 1
             while j < n:
-                if quote == '"' and scan_rhs[j] == "\\":
+                if scan_rhs[j] == "\\":
                     j += 2
                     continue
                 if scan_rhs[j] == quote:
@@ -346,44 +376,34 @@ def _redact_systemd_env_rhs(rhs: str, open_quote: Optional[str] = None) -> Tuple
             km = _SYSTEMD_KEY_PREFIX_RE.match(inner)
             if km:
                 found_key = True
-                out.append(f"{quote}{km.group(1)}=[REDACTED]{quote if closed else ''}")
+                if closed:
+                    next_pos, unclosed_q = _consume_word_tail(scan_rhs, j + 1, n)
+                    out.append(f"{quote}{km.group(1)}=[REDACTED]{quote}{unclosed_q or ''}")
+                    open_quote = unclosed_q
+                    i = next_pos
+                else:
+                    out.append(f"{quote}{km.group(1)}=[REDACTED]")
+                    open_quote = quote
+                    i = n
             else:
                 out.append(scan_rhs[i : (j + 1 if closed else n)])
-            if not closed:
-                open_quote = quote
-            i = j + 1 if closed else n
+                if not closed:
+                    open_quote = quote
+                i = j + 1 if closed else n
         else:
-            j = i
-            while j < n and not scan_rhs[j].isspace():
-                if scan_rhs[j] == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                if scan_rhs[j] in ('"', "'"):
-                    quote = scan_rhs[j]
-                    j += 1
-                    closed = False
-                    while j < n:
-                        if quote == '"' and scan_rhs[j] == "\\":
-                            j += 2
-                            continue
-                        if scan_rhs[j] == quote:
-                            closed = True
-                            j += 1
-                            break
-                        j += 1
-                    if not closed:
-                        open_quote = quote
-                        break
-                    continue
-                j += 1
+            j, unclosed_q = _consume_word_tail(scan_rhs, i, n)
             tok = scan_rhs[i:j]
             km = _SYSTEMD_KEY_PREFIX_RE.match(tok)
             if km:
                 found_key = True
+                if unclosed_q is not None:
+                    open_quote = unclosed_q
                 suffix = open_quote if open_quote is not None else ""
                 out.append(f"{km.group(1)}={suffix}[REDACTED]")
             else:
                 out.append(tok)
+                if unclosed_q is not None:
+                    open_quote = unclosed_q
             i = j
     return "".join(out) + cont_suffix, found_key, open_quote
 
@@ -487,7 +507,7 @@ _SECRET_LEAK_PATTERNS: List[Tuple[re.Pattern, str]] = [
         "AWS Access Key ID (AKIA...)",
     ),
 ]
-_INLINE_URL_SECRET_RE = re.compile(r"://([^/\s:@]+):([^/\s:@]{6,})@")
+_INLINE_URL_SECRET_RE = re.compile(r"://([^/\s:@]+):([^/\s@]+)@")
 
 
 def scan_for_secret_leak(text: str) -> Optional[str]:

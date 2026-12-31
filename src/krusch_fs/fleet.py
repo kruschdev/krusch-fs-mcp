@@ -246,7 +246,7 @@ _COMMENT_SECRET_RES = [
     re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])"),
     re.compile(r"(?<![A-Za-z0-9_-])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"),
 ]
-_INLINE_URL_SECRET_RE = re.compile(r"://([^/\s:@]+):([^/\s:@]{6,})@")
+_INLINE_URL_SECRET_RE = re.compile(r"://([^/\s:@]+):([^/\s@]+)@")
 _SYSTEMD_ENV_DIR_RE = re.compile(r"^(\s*Environment\s*=\s*)(.+)$")
 _SYSTEMD_KEY_PREFIX_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
 PRIV_RANK = {"standard": 0, "metadata_only": 1, "keys_only": 2, "vault_locked": 3}
@@ -307,6 +307,34 @@ def _ends_with_unescaped_backslash(line):
         i -= 1
     return (count % 2) == 1
 
+def _consume_word_tail(scan_rhs, pos, n):
+    j = pos
+    bs = chr(92)
+    unclosed_quote = None
+    while j < n and not scan_rhs[j].isspace():
+        if scan_rhs[j] == bs and j + 1 < n:
+            j += 2
+            continue
+        if scan_rhs[j] in ('"', "'"):
+            quote = scan_rhs[j]
+            j += 1
+            closed = False
+            while j < n:
+                if scan_rhs[j] == bs:
+                    j += 2
+                    continue
+                if scan_rhs[j] == quote:
+                    closed = True
+                    j += 1
+                    break
+                j += 1
+            if not closed:
+                unclosed_quote = quote
+                break
+            continue
+        j += 1
+    return j, unclosed_quote
+
 def _redact_systemd_env_rhs(rhs, open_quote=None):
     cont_suffix = ""
     scan_rhs = rhs
@@ -322,16 +350,18 @@ def _redact_systemd_env_rhs(rhs, open_quote=None):
         found_key = True
         j = 0
         while j < n:
-            if open_quote == '"' and scan_rhs[j] == bs:
+            if scan_rhs[j] == bs:
                 j += 2
                 continue
             if scan_rhs[j] == open_quote:
                 break
             j += 1
         if j < n and scan_rhs[j] == open_quote:
-            out.append(f"[REDACTED]{open_quote}")
-            open_quote = None
-            i = j + 1
+            closed_q = open_quote
+            next_pos, unclosed_q = _consume_word_tail(scan_rhs, j + 1, n)
+            out.append(f"[REDACTED]{closed_q}{unclosed_q or ''}")
+            open_quote = unclosed_q
+            i = next_pos
         else:
             out.append("[REDACTED]")
             return "".join(out) + cont_suffix, found_key, open_quote
@@ -345,7 +375,7 @@ def _redact_systemd_env_rhs(rhs, open_quote=None):
             quote = ch
             j = i + 1
             while j < n:
-                if quote == '"' and scan_rhs[j] == bs:
+                if scan_rhs[j] == bs:
                     j += 2
                     continue
                 if scan_rhs[j] == quote:
@@ -356,44 +386,34 @@ def _redact_systemd_env_rhs(rhs, open_quote=None):
             km = _SYSTEMD_KEY_PREFIX_RE.match(inner)
             if km:
                 found_key = True
-                out.append(f"{quote}{km.group(1)}=[REDACTED]{quote if closed else ''}")
+                if closed:
+                    next_pos, unclosed_q = _consume_word_tail(scan_rhs, j + 1, n)
+                    out.append(f"{quote}{km.group(1)}=[REDACTED]{quote}{unclosed_q or ''}")
+                    open_quote = unclosed_q
+                    i = next_pos
+                else:
+                    out.append(f"{quote}{km.group(1)}=[REDACTED]")
+                    open_quote = quote
+                    i = n
             else:
                 out.append(scan_rhs[i : (j + 1 if closed else n)])
-            if not closed:
-                open_quote = quote
-            i = j + 1 if closed else n
+                if not closed:
+                    open_quote = quote
+                i = j + 1 if closed else n
         else:
-            j = i
-            while j < n and not scan_rhs[j].isspace():
-                if scan_rhs[j] == bs and j + 1 < n:
-                    j += 2
-                    continue
-                if scan_rhs[j] in ('"', "'"):
-                    quote = scan_rhs[j]
-                    j += 1
-                    closed = False
-                    while j < n:
-                        if quote == '"' and scan_rhs[j] == bs:
-                            j += 2
-                            continue
-                        if scan_rhs[j] == quote:
-                            closed = True
-                            j += 1
-                            break
-                        j += 1
-                    if not closed:
-                        open_quote = quote
-                        break
-                    continue
-                j += 1
+            j, unclosed_q = _consume_word_tail(scan_rhs, i, n)
             tok = scan_rhs[i:j]
             km = _SYSTEMD_KEY_PREFIX_RE.match(tok)
             if km:
                 found_key = True
+                if unclosed_q is not None:
+                    open_quote = unclosed_q
                 suffix = open_quote if open_quote is not None else ""
                 out.append(f"{km.group(1)}={suffix}[REDACTED]")
             else:
                 out.append(tok)
+                if unclosed_q is not None:
+                    open_quote = unclosed_q
             i = j
     return "".join(out) + cont_suffix, found_key, open_quote
 
@@ -596,7 +616,7 @@ def _has_eligible_file_beneath(start_dirs, errors_list):
     return False
 
 def _emit_git_handoff(repo_dir, errors_list):
-    global emitted, truncated
+    global emitted, file_budget_exhausted
     repo_key = os.path.realpath(repo_dir)
     if repo_key in emitted_repos:
         return
@@ -609,12 +629,14 @@ def _emit_git_handoff(repo_dir, errors_list):
         real_cand = os.path.realpath(cand)
         if should_ignore_path(cand) or should_ignore_path(real_cand):
             continue
+        if real_cand in emitted_paths:
+            continue
         try:
             st = os.stat(cand)
             if not stat.S_ISREG(st.st_mode):
                 continue
             if emitted >= max_files:
-                truncated = True
+                file_budget_exhausted = True
                 return
             priv = most_restrictive_privacy(
                 classify_privacy(cand, st.st_size),
@@ -641,6 +663,7 @@ def _emit_git_handoff(repo_dir, errors_list):
                 "handoff_repo": repo_name,
                 "text_content": t_content,
             }))
+            emitted_paths.add(real_cand)
             emitted += 1
         except (OSError, ValueError, UnicodeError) as exc:
             errors_list.append(f"handoff_doc:{cand}:{exc}")
@@ -667,12 +690,14 @@ def _emit_git_handoff(repo_dir, errors_list):
                     real_ep = os.path.realpath(ep)
                     if should_ignore_path(ep) or should_ignore_path(real_ep):
                         continue
+                    if real_ep in emitted_paths:
+                        continue
                     try:
                         st = os.stat(ep)
                         if not stat.S_ISREG(st.st_mode):
                             continue
                         if emitted >= max_files:
-                            truncated = True
+                            file_budget_exhausted = True
                             return
                         priv = most_restrictive_privacy(
                             classify_privacy(ep, st.st_size),
@@ -696,6 +721,7 @@ def _emit_git_handoff(repo_dir, errors_list):
                             "handoff_repo": None,
                             "text_content": t_content,
                         }))
+                        emitted_paths.add(real_ep)
                         emitted += 1
                     except (OSError, ValueError, UnicodeError) as exc:
                         errors_list.append(f"handoff_env:{ep}:{exc}")
@@ -705,14 +731,16 @@ def _emit_git_handoff(repo_dir, errors_list):
             _probe_log.debug("Skipping env scan in %s: %s", ed, exc)
 
 emitted = 0
-truncated = False
+depth_truncated = False
+file_budget_exhausted = False
 errors = []
 resolved_roots = {}
 seen_abs_roots = set()
 emitted_repos = set()
+emitted_paths = set()
 
 for raw_r in roots:
-    if truncated:
+    if file_budget_exhausted:
         break
     r = os.path.expanduser(raw_r)
     abs_r = os.path.abspath(r)
@@ -733,8 +761,10 @@ for raw_r in roots:
     if should_ignore_path(abs_r) or should_ignore_path(real_r):
         continue
     if stat.S_ISREG(root_st.st_mode):
+        if real_r in emitted_paths:
+            continue
         if emitted >= max_files:
-            truncated = True
+            file_budget_exhausted = True
             break
         try:
             st = root_st
@@ -763,6 +793,7 @@ for raw_r in roots:
                 "handoff_repo": None,
                 "text_content": text_content,
             }))
+            emitted_paths.add(real_r)
             emitted += 1
         except (OSError, ValueError, UnicodeError) as exc:
             errors.append(f"file:{abs_r}:{exc}")
@@ -780,7 +811,7 @@ for raw_r in roots:
         errors.append(f"walk:{getattr(exc, 'filename', '')}:{exc}")
 
     for cur_dir, dirnames, filenames in os.walk(abs_r, topdown=True, onerror=_on_walk_error):
-        if truncated:
+        if file_budget_exhausted:
             break
         cur_depth = cur_dir.rstrip("/").count("/") - base_depth
         if os.path.exists(os.path.join(cur_dir, ".git")):
@@ -800,7 +831,7 @@ for raw_r in roots:
             if eligible_dirs and _has_eligible_file_beneath(
                 [os.path.join(cur_dir, d) for d in eligible_dirs], errors
             ):
-                truncated = True
+                depth_truncated = True
             dirnames[:] = []
         else:
             dirnames[:] = eligible_dirs
@@ -813,12 +844,14 @@ for raw_r in roots:
             real_fpath = os.path.realpath(abs_fpath)
             if should_ignore_path(abs_fpath) or should_ignore_path(real_fpath):
                 continue
+            if real_fpath in emitted_paths:
+                continue
             try:
                 st = os.lstat(abs_fpath)
                 if not stat.S_ISREG(st.st_mode):
                     continue
                 if emitted >= max_files:
-                    truncated = True
+                    file_budget_exhausted = True
                     break
                 priv = most_restrictive_privacy(
                     classify_privacy(abs_fpath, st.st_size),
@@ -845,11 +878,13 @@ for raw_r in roots:
                     "handoff_repo": None,
                     "text_content": t_content,
                 }))
+                emitted_paths.add(real_fpath)
                 emitted += 1
             except (OSError, ValueError, UnicodeError) as exc:
                 errors.append(f"file:{abs_fpath}:{exc}")
                 continue
 
+truncated = depth_truncated or file_budget_exhausted
 if emit_meta:
     print(json.dumps({
         "__krusch_fs_meta__": True,

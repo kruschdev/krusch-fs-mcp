@@ -1042,3 +1042,222 @@ def test_r02_store_fs_chunk_text_driver_sqlite_memory_and_backend_validation(mon
         embed_batch([], backend="olama")
     with pytest.raises(ValueError, match="Invalid embed_backend"):
         calibrate_query_similarity(0.0, backend="olama")
+
+
+def test_r03_systemd_word_tail_suffixes_and_single_quote_escapes(tmp_path):
+    svc_content = (
+        "[Service]\n"
+        'Environment="KEY=sec1"SECRET_TAIL NEXT=after_tail\n'
+        'Environment="K2=p1 \\\n'
+        '  p2"SUFFIX_SECRET\n'
+        'Environment=K3="p1 \\\n'
+        '  p2"EMB_SUFFIX_SECRET\n'
+        'Environment="K4=p1 \\\n'
+        '  p2""NOEQ_SECRET"\n'
+        "Environment='MESSAGE=it\\'s sunny' LANG=C\n"
+        "Environment='K5=it\\'s \\\n"
+        "  still \\'quoted\\'' NEXT_SQ=val_sq\n"
+        'Environment="K6=p1 \\\n'
+        '  p2"TAIL="p3 \\\n'
+        '  p4" AFTER_K6=end_k6\n'
+        "ExecStart=/usr/bin/app\n"
+    )
+    svc = tmp_path / "r03.service"
+    svc.write_text(svc_content, encoding="utf-8")
+
+    local_res, _ = parse_os_file_with_nexus(str(svc), PrivacyLevel.STANDARD, "h-r03")
+    local_txt = "\n".join(p.text for p in local_res.pages)
+
+    rem_scan = _run_remote_scanner(
+        {"roots": [str(svc)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True}
+    )
+    remote_txt = rem_scan[0]["text_content"]
+
+    rem_parsed, _ = parse_remote_text_with_nexus(str(svc), remote_txt, PrivacyLevel.STANDARD, "h-r03")
+    rem_parsed_txt = "\n".join(p.text for p in rem_parsed.pages)
+
+    leaked = (
+        "sec1",
+        "SECRET_TAIL",
+        "after_tail",
+        "p1",
+        "p2",
+        "SUFFIX_SECRET",
+        "EMB_SUFFIX_SECRET",
+        "NOEQ_SECRET",
+        "sunny",
+        "LANG=C",
+        "still",
+        "quoted",
+        "val_sq",
+        "p3",
+        "p4",
+        "TAIL=",
+        "end_k6",
+    )
+    for label, txt in (("local", local_txt), ("remote_scan", remote_txt), ("remote_parsed", rem_parsed_txt)):
+        for tok in leaked:
+            assert tok not in txt, f"Leaked {tok!r} in {label}:\n{txt}"
+        assert 'KEY=[REDACTED]' in txt
+        assert 'NEXT=[REDACTED]' in txt
+        assert 'MESSAGE=[REDACTED]' in txt
+        assert 'LANG=[REDACTED]' in txt
+        assert 'NEXT_SQ=[REDACTED]' in txt
+        assert 'AFTER_K6=[REDACTED]' in txt
+    assert local_txt == remote_txt
+    assert remote_txt == rem_parsed_txt
+
+    # Ensure .env single-quote literal backslash semantics were NOT changed
+    assert _has_unescaped_delim("abc\\'", "'") is True
+    assert _has_unescaped_delim("abc\\'", '"') is False
+
+
+def test_r03_env_comment_literal_url_passwords_and_placeholders(tmp_path):
+    from krusch_fs.shield import redact_secret_tokens, scan_for_secret_leak
+
+    env_p = tmp_path / ".env.r03"
+    env_p.write_text(
+        "# See PRIVATE KEY documentation\n"
+        "# URL https://user:demo@example.invalid\n"
+        "# URL https://user:sample:phrase@example.invalid\n"
+        "# URL https://user:REDACTED@example.invalid\n"
+        "# URL https://user:***@example.invalid\n"
+        "# URL https://user:<password>@example.invalid\n"
+        "# URL https://user:${DB_PASS}@example.invalid\n"
+        "APP_KEY=secretval\n",
+        encoding="utf-8",
+    )
+    local_res, _ = redact_env_content_to_pages(str(env_p), ".env.r03", "h-env-r03")
+    local_txt = local_res.pages[0].text
+    rem_scan = _run_remote_scanner(
+        {"roots": [str(env_p)], "known_hashes": {}, "max_depth": 2, "max_files": 10, "emit_meta": True}
+    )
+    remote_txt = rem_scan[0]["text_content"]
+
+    assert local_txt == remote_txt
+    assert "# See PRIVATE KEY documentation" in local_txt
+    assert "# URL https://user:REDACTED@example.invalid" in local_txt
+    assert "# URL https://user:***@example.invalid" in local_txt
+    assert "# URL https://user:<password>@example.invalid" in local_txt
+    assert "# URL https://user:${DB_PASS}@example.invalid" in local_txt
+    assert "demo" not in local_txt
+    assert "sample:phrase" not in local_txt
+    assert "secretval" not in local_txt
+    assert local_txt.count("# [REDACTED_COMMENT]") == 2
+    assert "APP_KEY=[REDACTED]" in local_txt
+
+    for raw in (
+        "https://user:demo@example.invalid",
+        "https://user:sample:phrase@example.invalid",
+    ):
+        assert scan_for_secret_leak(raw) == "Inline URL password"
+        cleaned = redact_secret_tokens(raw)
+        assert "://user:[REDACTED]@example.invalid" == cleaned.replace("https", "")
+        assert scan_for_secret_leak(cleaned) is None
+
+
+def test_r03_depth_truncation_continues_siblings_and_subsequent_roots(tmp_path):
+    def _run_scanner_no_ancestor_git(payload_obj: dict, ancestor_root: str) -> list[dict]:
+        script_code = REMOTE_SCANNER_SCRIPT_TEMPLATE.replace(
+            "__PAYLOAD_JSON_STR__", json.dumps(json.dumps(payload_obj))
+        )
+        prefix = (
+            "import os\n"
+            "_orig_exists = os.path.exists\n"
+            f"_ignore_git = os.path.join({ancestor_root!r}, '.git')\n"
+            "os.path.exists = lambda p: False if os.path.abspath(str(p)) == _ignore_git else _orig_exists(p)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", prefix + script_code], capture_output=True, text=True, check=True)
+        return [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+
+    root1 = tmp_path / "root1"
+    (root1 / "a" / "nested").mkdir(parents=True)
+    (root1 / "z").mkdir(parents=True)
+    (root1 / "top1.md").write_text("top1\n", encoding="utf-8")
+    (root1 / "a" / "at_limit.md").write_text("at_limit\n", encoding="utf-8")
+    (root1 / "a" / "nested" / "deep.md").write_text("deep\n", encoding="utf-8")
+    (root1 / "z" / "sibling.md").write_text("sibling\n", encoding="utf-8")
+
+    root2 = tmp_path / "root2"
+    root2.mkdir()
+    (root2 / "top2.md").write_text("top2\n", encoding="utf-8")
+
+    res = _run_scanner_no_ancestor_git(
+        {
+            "roots": [str(root1), str(root2)],
+            "known_hashes": {},
+            "max_depth": 1,
+            "max_files": 10,
+            "emit_meta": True,
+        },
+        "/tmp",
+    )
+    entries = [r for r in res if not r.get("__krusch_fs_meta__")]
+    meta = res[-1]
+    seen_paths = {e["file_path"] for e in entries}
+
+    assert str(root1 / "top1.md") in seen_paths
+    assert str(root1 / "a" / "at_limit.md") in seen_paths
+    assert str(root1 / "z" / "sibling.md") in seen_paths
+    assert str(root2 / "top2.md") in seen_paths
+    assert str(root1 / "a" / "nested" / "deep.md") not in seen_paths
+    assert meta["truncated"] is True
+    assert meta["complete"] is False
+
+
+def test_r03_overlapping_roots_no_false_exact_limit_truncation(tmp_path):
+    def _run_scanner_no_ancestor_git(payload_obj: dict, ancestor_root: str) -> list[dict]:
+        script_code = REMOTE_SCANNER_SCRIPT_TEMPLATE.replace(
+            "__PAYLOAD_JSON_STR__", json.dumps(json.dumps(payload_obj))
+        )
+        prefix = (
+            "import os\n"
+            "_orig_exists = os.path.exists\n"
+            f"_ignore_git = os.path.join({ancestor_root!r}, '.git')\n"
+            "os.path.exists = lambda p: False if os.path.abspath(str(p)) == _ignore_git else _orig_exists(p)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", prefix + script_code], capture_output=True, text=True, check=True)
+        return [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+
+    docs = tmp_path / "docs"
+    sub = docs / "n"
+    sub.mkdir(parents=True)
+    only = sub / "only.md"
+    only.write_text("# Only\n", encoding="utf-8")
+
+    for roots in ([str(docs), str(sub)], [str(sub), str(docs)], [str(only), str(docs)]):
+        res = _run_scanner_no_ancestor_git(
+            {"roots": roots, "known_hashes": {}, "max_depth": 2, "max_files": 1, "emit_meta": True},
+            "/tmp",
+        )
+        entries = [r for r in res if not r.get("__krusch_fs_meta__")]
+        meta = res[-1]
+        assert len(entries) == 1
+        assert entries[0]["file_path"] == str(only)
+        assert meta["truncated"] is False
+        assert meta["complete"] is True
+
+    # Overlapping repo file root + repo root with max_files=1
+    repo = tmp_path / "overlap_repo"
+    (repo / ".git").mkdir(parents=True)
+    readme = repo / "README.md"
+    readme.write_text("# Repo\n", encoding="utf-8")
+    repo_res = _run_scanner_no_ancestor_git(
+        {"roots": [str(readme), str(repo)], "known_hashes": {}, "max_depth": 2, "max_files": 1, "emit_meta": True},
+        "/tmp",
+    )
+    repo_entries = [r for r in repo_res if not r.get("__krusch_fs_meta__")]
+    assert len(repo_entries) == 1
+    assert repo_res[-1]["truncated"] is False
+    assert repo_res[-1]["complete"] is True
+
+    # Truly exceeding max_files with a second distinct file still reports truncated=True
+    (docs / "second.md").write_text("# Second\n", encoding="utf-8")
+    trunc_res = _run_scanner_no_ancestor_git(
+        {"roots": [str(docs), str(sub)], "known_hashes": {}, "max_depth": 2, "max_files": 1, "emit_meta": True},
+        "/tmp",
+    )
+    trunc_entries = [r for r in trunc_res if not r.get("__krusch_fs_meta__")]
+    assert len(trunc_entries) == 1
+    assert trunc_res[-1]["truncated"] is True
+    assert trunc_res[-1]["complete"] is False

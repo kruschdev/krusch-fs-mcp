@@ -279,7 +279,7 @@ def _tombstone_file_path(file_path: str, file_id: int) -> str:
 _TOMBSTONE_RE = re.compile(r"#replaced:\d+:\d+$")
 
 _URL_QUERY_SECRET_RE = re.compile(
-    r"([?&](?:password|passwd|pwd|token|secret|api_key|sslpassword)=)[^&#\s]*",
+    r"([?&](?:password|passwd|pwd|passphrase|token|access_token|refresh_token|id_token|auth_token|session_token|secret|client_secret|api_key|private_key|sslpassword)=)[^&#\s]*",
     flags=re.IGNORECASE,
 )
 
@@ -368,6 +368,39 @@ def _glob_to_regex(pattern: str) -> re.Pattern:
         elif ch == "?":
             parts.append("[^/]")
             i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] == "!":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j >= n:
+                parts.append(r"\[")
+                i += 1
+                continue
+            stuff = pattern[i + 1 : j]
+            if not stuff:
+                parts.append(r"\[\]")
+                i = j + 1
+                continue
+            negated = False
+            if stuff[0] == "!":
+                negated = True
+                stuff = stuff[1:]
+            esc_stuff = stuff.replace("\\", r"\\")
+            if esc_stuff.startswith("]"):
+                esc_stuff = r"\]" + esc_stuff[1:]
+            elif esc_stuff.startswith("^") and not negated:
+                esc_stuff = r"\^" + esc_stuff[1:]
+            class_expr = f"[^/{esc_stuff}]" if negated else f"(?!\\/)[{esc_stuff}]"
+            try:
+                re.compile(class_expr, flags=re.IGNORECASE)
+                parts.append(class_expr)
+            except re.error:
+                parts.append(re.escape(pattern[i : j + 1]))
+            i = j + 1
         else:
             parts.append(re.escape(ch))
             i += 1
@@ -377,11 +410,19 @@ def _glob_to_regex(pattern: str) -> re.Pattern:
 
 def _simple_stem_token(tok: str) -> str:
     t = tok.lower()
+    if len(t) >= 5 and t.endswith("ies"):
+        return t[:-3] + "y"
     if len(t) >= 6 and t.endswith("ing"):
-        return t[:-3]
+        base = t[:-3]
+        if len(base) >= 3 and base[-1] == base[-2] and base[-1] not in "lsz":
+            base = base[:-1]
+        return base
     if len(t) >= 5 and t.endswith("ed"):
-        return t[:-2]
-    if len(t) >= 5 and t.endswith("es"):
+        base = t[:-2]
+        if len(base) >= 3 and base[-1] == base[-2] and base[-1] not in "lsz":
+            base = base[:-1]
+        return base
+    if len(t) >= 5 and t.endswith(("sses", "shes", "ches", "xes", "zes")):
         return t[:-2]
     if len(t) >= 4 and t.endswith("s") and not t.endswith("ss"):
         return t[:-1]
@@ -588,6 +629,8 @@ class KruschFSClient:
                     unchanged_or_missing = (
                         int(st.st_size) == int(existing.size_bytes)
                         and float(st.st_mtime) == float(existing.mtime)
+                        and str(st.st_dev) == str(existing.device_id)
+                        and encode_inode_for_db(int(st.st_ino)) == existing.inode
                     )
                 except OSError:
                     unchanged_or_missing = False
@@ -850,6 +893,15 @@ class KruschFSClient:
                             locator=c_row.locator,
                             header=c_row.header or sec_hdr,
                         )
+                        if new_blocks_changed:
+                            c_text = c_row.content or ""
+                            if not c_text:
+                                p_txt = page_data.text or old_page.page_text or ""
+                                if c_row.char_start is not None and c_row.char_end is not None:
+                                    c_text = p_txt[c_row.char_start:c_row.char_end]
+                                else:
+                                    c_text = p_txt
+                            c_row.bbox = _match_quote_bbox(blocks_payload, c_text.strip() or c_text)
                     for m_row in (
                         db.query(PageMemory)
                         .filter(PageMemory.file_id == fs_file.id, PageMemory.page_number == p_num)
@@ -1029,6 +1081,7 @@ class KruschFSClient:
                 if _report is not None:
                     _report.memories_auto_extracted += 1
 
+        new_auto_slot_ids = set()
         if pending_embed_records:
             batch_vecs = self._embed_batch(
                 [txt for _, txt in pending_embed_records],
@@ -1040,6 +1093,12 @@ class KruschFSClient:
                 rec_obj.embedding_blob = emb_blob
                 rec_obj.embed_model = emb_tag
                 db.add(rec_obj)
+            db.flush()
+            new_auto_slot_ids = {
+                rec_obj.id
+                for rec_obj, _ in pending_embed_records
+                if isinstance(rec_obj, PageMemory) and rec_obj.auto_extracted
+            }
 
         for old_p_num, old_p in existing_pages.items():
             if old_p_num not in seen_page_numbers:
@@ -1058,6 +1117,28 @@ class KruschFSClient:
         # 3) Cross-page substring relocation (if shifted page was also modified)
         # 4) True content drift (clamp onto total_pages if file shrank, keeping is_drifted = True)
         if changed_or_removed_pages:
+            def _remove_duplicate_auto_slots(target_page_num: int, pinned: PageMemory) -> None:
+                dups = (
+                    db.query(PageMemory)
+                    .filter(
+                        PageMemory.file_id == fs_file.id,
+                        PageMemory.page_number == target_page_num,
+                        PageMemory.auto_extracted == True,  # noqa: E712
+                        PageMemory.category == pinned.category,
+                        PageMemory.memory_key == pinned.memory_key,
+                    )
+                    .all()
+                )
+                for dup in dups:
+                    if (
+                        dup.memory_content == pinned.memory_content
+                        or dup.quoted_sentence == pinned.quoted_sentence
+                    ):
+                        is_new = dup.id in new_auto_slot_ids
+                        db.delete(dup)
+                        if is_new and _report is not None and _report.memories_auto_extracted > 0:
+                            _report.memories_auto_extracted -= 1
+
             pinned_memories = (
                 db.query(PageMemory)
                 .filter(
@@ -1091,6 +1172,7 @@ class KruschFSClient:
                     mem.char_start = pos
                     mem.char_end = pos + len(mem.quoted_sentence)
                     mem.is_drifted = False
+                    _remove_duplicate_auto_slots(curr_page.page_number, mem)
                     continue
 
                 # 1b. Another page has exact matching anchor_page_hash (pure page shift)
@@ -1120,6 +1202,7 @@ class KruschFSClient:
                                 mem.char_start = pos
                                 mem.char_end = pos + len(mem.quoted_sentence)
                             mem.is_drifted = False
+                            _remove_duplicate_auto_slots(cand_page.page_number, mem)
                             if _report is not None:
                                 _report.memories_relocated += 1
                             relocated = True
@@ -1140,6 +1223,7 @@ class KruschFSClient:
                     mem.char_start = pos
                     mem.char_end = pos + len(mem.quoted_sentence)
                     mem.is_drifted = False
+                    _remove_duplicate_auto_slots(curr_page.page_number, mem)
                     continue
 
                 # 3. Cross-page substring relocation
@@ -1163,6 +1247,7 @@ class KruschFSClient:
                             mem.char_start = pos
                             mem.char_end = pos + len(mem.quoted_sentence)
                             mem.is_drifted = False
+                            _remove_duplicate_auto_slots(cand_page.page_number, mem)
                             if _report is not None:
                                 _report.memories_relocated += 1
                             relocated = True
@@ -1420,6 +1505,8 @@ class KruschFSClient:
                 .first()
             )
             orig_was_deleted: Optional[bool] = None
+            moved_rebound = False
+            defer_identity_reassignment = False
 
             existing_has_inode = bool(
                 existing_by_path is not None
@@ -1468,7 +1555,23 @@ class KruschFSClient:
                             )
                         else:
                             old_path_confirmed_gone = True
+                if moved_candidate is not None and not old_path_confirmed_gone and existing_by_path is not None and identity_mismatch:
+                    defer_identity_reassignment = True
                 if moved_candidate is not None and old_path_confirmed_gone:
+                    if (
+                        entry.get("text_content") is None
+                        and privacy in (PrivacyLevel.STANDARD, PrivacyLevel.KEYS_ONLY)
+                        and (
+                            moved_candidate.is_deleted
+                            or moved_candidate.file_hash != file_hash
+                            or moved_candidate.privacy_level != privacy.value
+                        )
+                    ):
+                        if _report is not None:
+                            _report.files_unchanged += 1
+                        if existing_by_path is not None and not existing_by_path.is_deleted:
+                            return existing_by_path
+                        return moved_candidate
                     if existing_by_path is not None:
                         self._soft_delete_file_row(
                             db,
@@ -1510,6 +1613,7 @@ class KruschFSClient:
                     db.flush()
                     existing_by_path = moved_candidate
                     identity_mismatch = False
+                    moved_rebound = True
 
             if (
                 entry.get("unchanged")
@@ -1519,6 +1623,8 @@ class KruschFSClient:
                 and existing_by_path.privacy_level == privacy.value
                 and not existing_by_path.is_deleted
                 and not identity_mismatch
+                and not moved_rebound
+                and not orig_was_deleted
             ):
                 ws_changed = existing_by_path.workspace != target_ws
                 existing_by_path.workspace = target_ws
@@ -1544,12 +1650,14 @@ class KruschFSClient:
 
             if (
                 not force
-                and (entry.get("unchanged") or (existing_by_path and existing_by_path.file_hash == file_hash))
                 and existing_by_path
+                and existing_by_path.file_hash == file_hash
                 and not existing_by_path.is_deleted
                 and existing_by_path.workspace == target_ws
                 and existing_by_path.privacy_level == privacy.value
                 and not identity_mismatch
+                and not moved_rebound
+                and not orig_was_deleted
             ):
                 existing_by_path.mtime = mtime
                 existing_by_path.atime = atime
@@ -1567,21 +1675,43 @@ class KruschFSClient:
             # Never replace existing content with a "[STANDARD] ..." placeholder when text_content is absent
             if (
                 existing_by_path is not None
-                and not existing_by_path.is_deleted
                 and entry.get("text_content") is None
                 and privacy in (PrivacyLevel.STANDARD, PrivacyLevel.KEYS_ONLY)
                 and (
-                    existing_by_path.privacy_level != privacy.value
+                    existing_by_path.is_deleted
+                    or bool(orig_was_deleted)
+                    or existing_by_path.privacy_level != privacy.value
                     or (identity_mismatch and existing_by_path.file_hash == file_hash)
+                    or (moved_rebound and existing_by_path.file_hash != file_hash)
                 )
             ):
-                if existing_by_path.privacy_level == privacy.value and identity_mismatch:
+                if moved_rebound:
+                    db.rollback()
+                    db.refresh(existing_by_path)
+                elif (
+                    not existing_by_path.is_deleted
+                    and not orig_was_deleted
+                    and existing_by_path.privacy_level == privacy.value
+                    and identity_mismatch
+                    and not defer_identity_reassignment
+                ):
+                    ws_changed = existing_by_path.workspace != target_ws
+                    existing_by_path.workspace = target_ws
                     existing_by_path.device_id = device_id
                     existing_by_path.inode = db_inode
                     existing_by_path.mtime = mtime
                     existing_by_path.atime = atime
                     existing_by_path.size_bytes = size_bytes
+                    if handoff_repo and not existing_by_path.handoff_repo:
+                        existing_by_path.handoff_repo = handoff_repo
                     existing_by_path.updated_at = datetime.now(timezone.utc)
+                    if ws_changed:
+                        self._update_citations_on_rename(
+                            db,
+                            existing_by_path,
+                            existing_by_path.file_name,
+                            existing_by_path.file_name,
+                        )
                     db.commit()
                     db.refresh(existing_by_path)
                 if _report is not None:
@@ -1593,6 +1723,20 @@ class KruschFSClient:
             if handoff_repo and _report is not None:
                 _report.repo_boundaries_handed_off += 1
 
+            effective_device_id = (
+                existing_by_path.device_id
+                if defer_identity_reassignment and existing_by_path is not None
+                else device_id
+            )
+            effective_inode = (
+                decode_inode_from_db(existing_by_path.inode)
+                if (
+                    defer_identity_reassignment
+                    and existing_by_path is not None
+                    and existing_by_path.inode is not None
+                )
+                else inode
+            )
             parsed_res, auto_slots = parse_remote_text_with_nexus(
                 file_path=abs_path,
                 text_content=entry.get("text_content"),
@@ -1604,8 +1748,8 @@ class KruschFSClient:
                 db=db,
                 node_name=host_node,
                 abs_path=abs_path,
-                device_id=device_id,
-                inode=inode,
+                device_id=effective_device_id,
+                inode=effective_inode,
                 size_bytes=size_bytes,
                 mtime=mtime,
                 atime=atime,
@@ -1863,9 +2007,12 @@ class KruschFSClient:
             stream_kwargs["known_privacy"] = known_privacy
 
         entries = stream_remote_node_entries(**stream_kwargs)
-        scan_complete = getattr(entries, "complete", False) is True
+        scan_truncated = getattr(entries, "truncated", False) is True
+        scan_complete = (getattr(entries, "complete", False) is True) and not scan_truncated
         resolved_roots = getattr(entries, "resolved_roots", None)
         scan_errors = [str(e) for e in (getattr(entries, "errors", None) or [])]
+        if scan_truncated and not any("truncated" in e.lower() for e in scan_errors):
+            scan_errors.append("remote scan truncated (max_files/max_depth limit reached)")
 
         report.files_discovered = len(entries)
         seen_remote_paths: set = {
@@ -2052,14 +2199,19 @@ class KruschFSClient:
                         ssh_target_override=ssh_target,
                         force=force,
                     )
-                    if not scan_complete and scan_errors:
+                    if not scan_complete:
+                        err_msg = (
+                            "; ".join(scan_errors)[:240]
+                            if scan_errors
+                            else "incomplete remote scan (missing completion metadata)"
+                        )
                         node_results.append(
                             FleetNodeSyncResult(
                                 host_node=node_name,
                                 role=node_role,
                                 status="error",
                                 ssh_target=ssh_target,
-                                error="; ".join(scan_errors)[:240],
+                                error=err_msg,
                                 report=rep,
                             )
                         )
@@ -2638,12 +2790,6 @@ class KruschFSClient:
                 q_stems = {_simple_stem_token(t) for t in q_tokens}
                 b_stems = {_simple_stem_token(t) for t in blob_tokens}
                 hits_cnt = len(q_stems & b_stems)
-                if hits_cnt == 0:
-                    q_prefixes = {t[:4] for t in q_tokens if len(t) >= 5}
-                    if q_prefixes:
-                        hits_cnt = sum(
-                            1 for qp in q_prefixes if any(bt.startswith(qp) for bt in blob_tokens)
-                        )
                 return hits_cnt / max(1, len(q_tokens))
 
             q_vec_is_sparse = False
@@ -3100,7 +3246,10 @@ class KruschFSClient:
             if pattern:
                 p_clean = pattern.strip()
                 if p_clean not in ("*", "**", "*.*", ""):
-                    if "*" in p_clean or "?" in p_clean:
+                    has_glob_meta = ("*" in p_clean or "?" in p_clean) or (
+                        "[" in p_clean and "]" in p_clean[p_clean.index("[") + 1 :]
+                    )
+                    if has_glob_meta:
                         glob_pattern = p_clean.lower()
                     else:
                         sql_lit = (

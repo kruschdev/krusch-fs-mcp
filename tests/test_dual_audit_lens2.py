@@ -1841,3 +1841,665 @@ def test_r02_cli_sqlalchemy_error_and_reject_node_all_on_singular_commands(capsy
     assert fs_cli._validate_node_or_all_arg("all") == "all"
     with pytest.raises(argparse.ArgumentTypeError):
         fs_cli._validate_single_node_arg("all")
+
+
+def test_r03_soft_deleted_remote_resurrection_guard_and_chunk_rebuild(fs_client):
+    client, _, _ = fs_client
+    orig_text = "# Guide\nPrimary token policy rotates keys every 90 days.\n"
+    client.index_remote_entry(
+        "remote-res",
+        {
+            "file_path": "/srv/docs/guide.md",
+            "device_id": "10",
+            "inode": 9001,
+            "size_bytes": len(orig_text),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "h_guide_1",
+            "unchanged": False,
+            "text_content": orig_text,
+        },
+    )
+    mem = client.remember_on_page(
+        "/srv/docs/guide.md",
+        page_number=1,
+        memory_content="Keys rotate every 90 days",
+        quoted_sentence="Primary token policy rotates keys every 90 days.",
+        host_node="remote-res",
+    )
+
+    # Soft-delete the file (wipes FSChunk, flags memory drifted, keeps FSPage text)
+    db = client.SessionLocal()
+    try:
+        row = db.query(FSFile).filter(FSFile.host_node == "remote-res").first()
+        client._soft_delete_file_row(db, row)
+        db.commit()
+    finally:
+        db.close()
+
+    # 1) Same-path resurrection with text_content=None must NOT overwrite FSPage with [STANDARD]
+    client.index_remote_entry(
+        "remote-res",
+        {
+            "file_path": "/srv/docs/guide.md",
+            "device_id": "10",
+            "inode": 9001,
+            "size_bytes": len(orig_text),
+            "mtime": 1700000010.0,
+            "atime": 1700000010.0,
+            "privacy_level": "standard",
+            "file_hash": "h_guide_1",
+            "unchanged": True,
+            "text_content": None,
+        },
+    )
+    db = client.SessionLocal()
+    try:
+        row = db.query(FSFile).filter(FSFile.host_node == "remote-res").first()
+        assert row.is_deleted is True
+        page = db.query(FSPage).filter(FSPage.file_id == row.id).first()
+        assert "rotates keys every 90 days" in page.page_text
+        assert "[STANDARD]" not in page.page_text
+        assert db.query(FSChunk).filter(FSChunk.file_id == row.id).count() == 0
+    finally:
+        db.close()
+
+    # 2) Move resurrection with text_content=None must also keep is_deleted=True and FSPage intact
+    client.index_remote_entry(
+        "remote-res",
+        {
+            "file_path": "/srv/docs/guide-moved.md",
+            "device_id": "10",
+            "inode": 9001,
+            "size_bytes": len(orig_text),
+            "mtime": 1700000015.0,
+            "atime": 1700000015.0,
+            "privacy_level": "standard",
+            "file_hash": "h_guide_1",
+            "unchanged": True,
+            "text_content": None,
+        },
+    )
+    db = client.SessionLocal()
+    try:
+        row = db.query(FSFile).filter(FSFile.host_node == "remote-res").first()
+        assert row.is_deleted is True
+        assert row.file_path == "/srv/docs/guide.md"
+        page = db.query(FSPage).filter(FSPage.file_id == row.id).first()
+        assert "rotates keys every 90 days" in page.page_text
+        assert "[STANDARD]" not in page.page_text
+    finally:
+        db.close()
+
+    # 3) Move resurrection WITH text_content (even if unchanged=True and same hash)
+    #    rebuilds FSChunk and clears is_drifted=False
+    resurrected = client.index_remote_entry(
+        "remote-res",
+        {
+            "file_path": "/srv/docs/guide-moved.md",
+            "device_id": "10",
+            "inode": 9001,
+            "size_bytes": len(orig_text),
+            "mtime": 1700000020.0,
+            "atime": 1700000020.0,
+            "privacy_level": "standard",
+            "file_hash": "h_guide_1",
+            "unchanged": True,
+            "text_content": orig_text,
+        },
+    )
+    assert resurrected.is_deleted is False
+    assert resurrected.file_path == "/srv/docs/guide-moved.md"
+    db = client.SessionLocal()
+    try:
+        assert db.query(FSChunk).filter(FSChunk.file_id == resurrected.id).count() >= 1
+        m_row = db.query(PageMemory).filter(PageMemory.id == mem.id).first()
+        assert m_row is not None and m_row.is_drifted is False
+    finally:
+        db.close()
+
+
+def test_r03_remote_overwrite_identity_deferral_and_hash_mismatch_guard(fs_client):
+    client, _, _ = fs_client
+    text_a = "# Alpha\nAlpha original content.\n"
+    text_b = "# Beta\nBeta original content.\n"
+
+    client.index_remote_entry(
+        "remote-ov",
+        {
+            "file_path": "/srv/a.md",
+            "device_id": "1",
+            "inode": 100,
+            "size_bytes": len(text_a),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "hA",
+            "unchanged": False,
+            "text_content": text_a,
+        },
+    )
+    client.index_remote_entry(
+        "remote-ov",
+        {
+            "file_path": "/srv/b.md",
+            "device_id": "1",
+            "inode": 200,
+            "size_bytes": len(text_b),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "hB",
+            "unchanged": False,
+            "text_content": text_b,
+        },
+    )
+
+    # 1) Incomplete scan (seen_remote_paths=None): must NOT steal A's inode 100 onto B
+    client.index_remote_entry(
+        "remote-ov",
+        {
+            "file_path": "/srv/b.md",
+            "device_id": "1",
+            "inode": 100,
+            "size_bytes": len(text_b),
+            "mtime": 1700000010.0,
+            "atime": 1700000010.0,
+            "privacy_level": "standard",
+            "file_hash": "hB",
+            "unchanged": True,
+            "text_content": None,
+        },
+        seen_remote_paths=None,
+        scanned_roots=["/srv"],
+    )
+    db = client.SessionLocal()
+    try:
+        row_a = db.query(FSFile).filter(FSFile.host_node == "remote-ov", FSFile.file_path == "/srv/a.md").first()
+        row_b = db.query(FSFile).filter(FSFile.host_node == "remote-ov", FSFile.file_path == "/srv/b.md").first()
+        assert decode_inode_from_db(row_a.inode) == 100 and not row_a.is_deleted
+        assert decode_inode_from_db(row_b.inode) == 200 and not row_b.is_deleted
+    finally:
+        db.close()
+
+    # 2) Incomplete scan with fresh text_content for B still must NOT steal A's inode while A is active
+    text_b2 = "# Beta\nBeta updated content.\n"
+    client.index_remote_entry(
+        "remote-ov",
+        {
+            "file_path": "/srv/b.md",
+            "device_id": "1",
+            "inode": 100,
+            "size_bytes": len(text_b2),
+            "mtime": 1700000015.0,
+            "atime": 1700000015.0,
+            "privacy_level": "standard",
+            "file_hash": "hB2",
+            "unchanged": False,
+            "text_content": text_b2,
+        },
+        seen_remote_paths=None,
+        scanned_roots=["/srv"],
+    )
+    db = client.SessionLocal()
+    try:
+        row_b = db.query(FSFile).filter(FSFile.host_node == "remote-ov", FSFile.file_path == "/srv/b.md").first()
+        assert decode_inode_from_db(row_b.inode) == 200
+        page_b = db.query(FSPage).filter(FSPage.file_id == row_b.id).first()
+        assert "Beta updated content." in page_b.page_text
+    finally:
+        db.close()
+
+    # 3) Complete scan confirms A gone, incoming B has inode=100, file_hash="hB2" (!= hA), text_content=None, unchanged=True:
+    #    must keep B's content intact and NOT overwrite with stale A pages or [STANDARD] placeholder
+    client.index_remote_entry(
+        "remote-ov",
+        {
+            "file_path": "/srv/b.md",
+            "device_id": "1",
+            "inode": 100,
+            "size_bytes": len(text_b2),
+            "mtime": 1700000020.0,
+            "atime": 1700000020.0,
+            "privacy_level": "standard",
+            "file_hash": "hB2",
+            "unchanged": True,
+            "text_content": None,
+        },
+        seen_remote_paths={"/srv/b.md"},
+        scanned_roots=["/srv"],
+    )
+    db = client.SessionLocal()
+    try:
+        row_b = db.query(FSFile).filter(FSFile.host_node == "remote-ov", FSFile.file_path == "/srv/b.md").first()
+        assert row_b is not None and not row_b.is_deleted
+        page_b = db.query(FSPage).filter(FSPage.file_id == row_b.id).first()
+        assert "Beta updated content." in page_b.page_text
+        assert "[STANDARD]" not in page_b.page_text
+    finally:
+        db.close()
+
+    # 4) Complete scan confirms A gone, incoming B has inode=100, file_hash="hC", text_content provided (even unchanged=True):
+    #    transfers A -> B, tombstones old B, and stores fresh content without taking unchanged shortcut
+    text_c = "# Gamma\nFresh transferred content.\n"
+    client.index_remote_entry(
+        "remote-ov",
+        {
+            "file_path": "/srv/b.md",
+            "device_id": "1",
+            "inode": 100,
+            "size_bytes": len(text_c),
+            "mtime": 1700000030.0,
+            "atime": 1700000030.0,
+            "privacy_level": "standard",
+            "file_hash": "hC",
+            "unchanged": True,
+            "text_content": text_c,
+        },
+        seen_remote_paths={"/srv/b.md"},
+        scanned_roots=["/srv"],
+    )
+    db = client.SessionLocal()
+    try:
+        row_b = db.query(FSFile).filter(FSFile.host_node == "remote-ov", FSFile.file_path == "/srv/b.md").first()
+        assert row_b is not None and not row_b.is_deleted
+        assert row_b.file_hash == "hC"
+        assert decode_inode_from_db(row_b.inode) == 100
+        page_b = db.query(FSPage).filter(FSPage.file_id == row_b.id).first()
+        assert "Fresh transferred content." in page_b.page_text
+    finally:
+        db.close()
+
+
+def test_r03_placeholder_guard_updates_workspace_and_citations(fs_client):
+    client, _, _ = fs_client
+    doc_text = "# Config\nSetting alpha equals enabled.\n"
+    client.index_remote_entry(
+        "remote-ws",
+        {
+            "file_path": "/srv/cfg/app.md",
+            "device_id": "5",
+            "inode": 300,
+            "size_bytes": len(doc_text),
+            "mtime": 1700000000.0,
+            "atime": 1700000000.0,
+            "privacy_level": "standard",
+            "file_hash": "h_cfg_1",
+            "unchanged": False,
+            "text_content": doc_text,
+        },
+        workspace="user_docs",
+    )
+    client.remember_on_page(
+        "/srv/cfg/app.md",
+        page_number=1,
+        memory_content="Alpha is enabled",
+        quoted_sentence="Setting alpha equals enabled.",
+        host_node="remote-ws",
+    )
+
+    # Replacement inode (301, no active moved_candidate), unchanged hash, text_content=None, workspace changed
+    client.index_remote_entry(
+        "remote-ws",
+        {
+            "file_path": "/srv/cfg/app.md",
+            "device_id": "5",
+            "inode": 301,
+            "size_bytes": len(doc_text),
+            "mtime": 1700000010.0,
+            "atime": 1700000010.0,
+            "privacy_level": "standard",
+            "file_hash": "h_cfg_1",
+            "unchanged": False,
+            "text_content": None,
+        },
+        workspace="system_config",
+    )
+    db = client.SessionLocal()
+    try:
+        f_row = db.query(FSFile).filter(FSFile.host_node == "remote-ws", FSFile.file_path == "/srv/cfg/app.md").first()
+        assert decode_inode_from_db(f_row.inode) == 301
+        assert f_row.workspace == "system_config"
+        assert all(p.workspace == "system_config" for p in db.query(FSPage).filter(FSPage.file_id == f_row.id).all())
+        assert all(c.workspace == "system_config" for c in db.query(FSChunk).filter(FSChunk.file_id == f_row.id).all())
+        assert all(m.workspace == "system_config" for m in db.query(PageMemory).filter(PageMemory.file_id == f_row.id).all())
+    finally:
+        db.close()
+
+
+def test_r03_url_credential_query_params_and_nested_paren_quoted_paths(fs_client):
+    client, _, _ = fs_client
+    from krusch_fs.client import _redact_url_query_secrets, format_public_status
+
+    secret_keys = (
+        "access_token",
+        "client_secret",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "private_key",
+        "passphrase",
+        "session_token",
+    )
+    for k in secret_keys:
+        raw_url = f"postgresql://alice@db.internal:5432/app?{k}=TopSec_{k}_Val&{k.upper()}=UpperSec_{k}"
+        red = _redact_url_query_secrets(raw_url)
+        assert f"TopSec_{k}_Val" not in red
+        assert f"UpperSec_{k}" not in red
+        assert f"{k}=<redacted>" in red
+
+    pub = format_public_status(
+        {"db_url": "postgresql://alice@db.internal:5432/app?access_token=SecretAT&passphrase=SecretPP"}
+    )
+    assert "SecretAT" not in pub["db_url"]
+    assert "SecretPP" not in pub["db_url"]
+
+    # Nested parens inside single- and double-quoted private paths in MCP sanitizer
+    s1 = fs_mcp._sanitize_mcp_error_message("cannot open '/home/alice/Report (revised (2)).pdf': denied")
+    assert s1 == "cannot open '<redacted-path>': denied"
+
+    s2 = fs_mcp._sanitize_mcp_error_message('failed reading "/mnt/vault/Tax (2025 (final)).pdf"')
+    assert s2 == 'failed reading "<redacted-path>"'
+
+    s3 = fs_mcp._sanitize_mcp_error_message("copy '/home/alice/A (1 (2)).txt' to '/var/tmp/B (3).txt'")
+    assert s3 == "copy '<redacted-path>' to '<redacted-path>'"
+
+
+def test_r03_precheck_local_page_bounds_detects_inode_replacement(fs_client):
+    client, root, _ = fs_client
+    doc = root / "same_meta.md"
+    content_v1 = "# One\nSingle page content alpha.\n"
+    doc.write_text(content_v1, encoding="utf-8")
+    st_v1 = os.stat(doc)
+    client.index_file(str(doc))
+
+    # Replace atomically with a new inode having the exact same size and mtime, now with 2 pages
+    content_v2 = "# P1\nShort one.\n\n# P2\nShort now!\n"
+    assert len(content_v2) == len(content_v1)
+    tmp_file = root / "same_meta.md.tmp"
+    tmp_file.write_text(content_v2, encoding="utf-8")
+    os.utime(tmp_file, (st_v1.st_atime, st_v1.st_mtime))
+    os.replace(tmp_file, doc)
+    st_v2 = os.stat(doc)
+    assert st_v2.st_size == st_v1.st_size
+    assert st_v2.st_mtime == st_v1.st_mtime
+    assert st_v2.st_ino != st_v1.st_ino
+
+    # Bounds precheck must NOT raise PageNumberOutOfRangeError; refresh updates total_pages to 2
+    pv = client.read_page(str(doc), page_number=2)
+    assert pv.page_number == 2
+    assert "Short now!" in pv.text
+
+
+def test_r03_same_page_hash_refresh_recomputes_chunk_bbox(fs_client):
+    client, _, _ = fs_client
+    page_text = "Quarterly budget variance remained under two percent."
+    blocks_v1 = [ContentBlock(text=page_text, bbox=[10, 20, 100, 40])]
+    blocks_v2 = [ContentBlock(text=page_text, bbox=[55, 66, 220, 99])]
+    blocks_v3 = [ContentBlock(text="completely different block text", bbox=[1, 2, 3, 4])]
+
+    db = client.SessionLocal()
+    try:
+        pr1 = ParserResult(
+            filename="budget.pdf",
+            mime="application/pdf",
+            detected_mime="application/pdf",
+            file_hash="h_bud_1",
+            parser_name="test",
+            parser_version="1.0",
+            pages=[PageData(index=1, text=page_text, locator="P1", blocks=blocks_v1, char_count=len(page_text))],
+        )
+        f1 = client._upsert_parsed_file_pages(
+            db=db,
+            node_name=client.config.host_node,
+            abs_path="/srv/docs/budget.pdf",
+            device_id="1",
+            inode=777,
+            size_bytes=len(page_text),
+            mtime=1700000000.0,
+            atime=1700000000.0,
+            file_hash="h_bud_1",
+            privacy=PrivacyLevel.STANDARD,
+            target_ws="user_docs",
+            handoff_repo=None,
+            parsed_res=pr1,
+            auto_slots=[],
+            existing_by_path=None,
+        )
+        c1 = db.query(FSChunk).filter(FSChunk.file_id == f1.id).first()
+        assert json.loads(c1.bbox) == [10, 20, 100, 40]
+
+        # Same page_hash, updated bbox coordinates
+        pr2 = ParserResult(
+            filename="budget.pdf",
+            mime="application/pdf",
+            detected_mime="application/pdf",
+            file_hash="h_bud_2",
+            parser_name="test",
+            parser_version="1.0",
+            pages=[PageData(index=1, text=page_text, locator="P1", blocks=blocks_v2, char_count=len(page_text))],
+        )
+        client._upsert_parsed_file_pages(
+            db=db,
+            node_name=client.config.host_node,
+            abs_path="/srv/docs/budget.pdf",
+            device_id="1",
+            inode=777,
+            size_bytes=len(page_text),
+            mtime=1700000001.0,
+            atime=1700000001.0,
+            file_hash="h_bud_2",
+            privacy=PrivacyLevel.STANDARD,
+            target_ws="user_docs",
+            handoff_repo=None,
+            parsed_res=pr2,
+            auto_slots=[],
+            existing_by_path=f1,
+        )
+        c2 = db.query(FSChunk).filter(FSChunk.file_id == f1.id).first()
+        assert json.loads(c2.bbox) == [55, 66, 220, 99]
+
+        # Same page_hash, unmatched blocks -> bbox cleared to None
+        pr3 = ParserResult(
+            filename="budget.pdf",
+            mime="application/pdf",
+            detected_mime="application/pdf",
+            file_hash="h_bud_3",
+            parser_name="test",
+            parser_version="1.0",
+            pages=[PageData(index=1, text=page_text, locator="P1", blocks=blocks_v3, char_count=len(page_text))],
+        )
+        client._upsert_parsed_file_pages(
+            db=db,
+            node_name=client.config.host_node,
+            abs_path="/srv/docs/budget.pdf",
+            device_id="1",
+            inode=777,
+            size_bytes=len(page_text),
+            mtime=1700000002.0,
+            atime=1700000002.0,
+            file_hash="h_bud_3",
+            privacy=PrivacyLevel.STANDARD,
+            target_ws="user_docs",
+            handoff_repo=None,
+            parsed_res=pr3,
+            auto_slots=[],
+            existing_by_path=f1,
+        )
+        c3 = db.query(FSChunk).filter(FSChunk.file_id == f1.id).first()
+        assert c3.bbox is None
+    finally:
+        db.close()
+
+    hits = client.search("budget variance", include_memories=False, limit=2)
+    assert hits and hits[0].bbox is None
+
+
+def test_r03_promoted_memory_does_not_duplicate_on_page_shift(fs_client):
+    client, root, _ = fs_client
+    svc = root / "worker.service"
+    svc.write_text("[Service]\nExecStart=/usr/bin/worker-daemon\n", encoding="utf-8")
+    client.index_file(str(svc), workspace=WorkspaceZone.SYSTEM_CONFIG.value)
+
+    # Promote the auto-extracted [Service] ExecStart memory to pinned (auto_extracted=False)
+    db = client.SessionLocal()
+    try:
+        auto_mem = (
+            db.query(PageMemory)
+            .filter(PageMemory.auto_extracted == True)  # noqa: E712
+            .first()
+        )
+        assert auto_mem is not None
+        auto_mem.auto_extracted = False
+        promoted_id = auto_mem.id
+        promoted_key = auto_mem.memory_key
+        db.commit()
+    finally:
+        db.close()
+
+    # Prepend [Unit] section so [Service] shifts from page 1 to page 2 (exact hash shift)
+    svc.write_text("[Unit]\nDescription=Worker Daemon\n\n[Service]\nExecStart=/usr/bin/worker-daemon\n", encoding="utf-8")
+    client.index_file(str(svc), workspace=WorkspaceZone.SYSTEM_CONFIG.value)
+
+    db = client.SessionLocal()
+    try:
+        mems = (
+            db.query(PageMemory)
+            .filter(PageMemory.memory_key == promoted_key)
+            .all()
+        )
+        assert len(mems) == 1
+        assert mems[0].id == promoted_id
+        assert mems[0].auto_extracted is False
+        assert mems[0].page_number == 2
+        assert mems[0].is_drifted is False
+    finally:
+        db.close()
+
+    # Also verify modified shifted page (cross-page substring relocation) doesn't duplicate
+    svc.write_text(
+        "[Unit]\nDescription=Worker Daemon v2\n\n[Service]\nExecStart=/usr/bin/worker-daemon\nRestart=always\n",
+        encoding="utf-8",
+    )
+    client.index_file(str(svc), workspace=WorkspaceZone.SYSTEM_CONFIG.value)
+    db = client.SessionLocal()
+    try:
+        mems = db.query(PageMemory).filter(PageMemory.memory_key == promoted_key).all()
+        assert len(mems) == 1
+        assert mems[0].id == promoted_id
+        assert mems[0].auto_extracted is False
+        assert mems[0].is_drifted is False
+    finally:
+        db.close()
+
+
+def test_r03_stem_scoring_prefers_exact_stems_over_loose_prefixes(fs_client, monkeypatch):
+    from krusch_fs.client import _simple_stem_token
+
+    assert _simple_stem_token("running") == "run"
+    assert _simple_stem_token("runs") == "run"
+    assert _simple_stem_token("auditing") == "audit"
+    assert _simple_stem_token("audits") == "audit"
+    assert _simple_stem_token("auditorium") != "audit"
+
+    client, root, _ = fs_client
+    doc1 = root / "runs_doc.md"
+    preamble = " ".join(["filler"] * 260)
+    doc1.write_text(f"# Report\n{preamble}\n\nScheduled job runs every midnight.\n", encoding="utf-8")
+
+    doc2 = root / "audit_doc.md"
+    doc2.write_text(
+        "# Facilities\nThe main auditorium holds two hundred guests.\n\n"
+        + " ".join(["spacer"] * 260)
+        + "\n\nQuarterly security audits verify access policies.\n",
+        encoding="utf-8",
+    )
+    client.scan_path(str(doc1))
+    client.scan_path(str(doc2))
+
+    monkeypatch.setattr(client, "_embed", lambda *a, **kw: None)
+
+    run_hits = client.search("running", limit=3)
+    assert run_hits
+    assert "runs" in run_hits[0].snippet.lower()
+    assert "# Report" not in run_hits[0].snippet
+
+    audit_hits = client.search("auditing", limit=3)
+    assert audit_hits
+    assert "audits" in audit_hits[0].snippet.lower()
+    assert "auditorium" not in audit_hits[0].snippet.lower()
+
+
+def test_r03_glob_character_classes_and_slash_exclusion(fs_client):
+    from krusch_fs.client import _glob_to_regex
+
+    assert _glob_to_regex("file[0-9].conf").match("file3.conf")
+    assert not _glob_to_regex("file[0-9].conf").match("filea.conf")
+    assert _glob_to_regex("file[!0-9].conf").match("filea.conf")
+    assert not _glob_to_regex("file[!0-9].conf").match("file3.conf")
+    assert not _glob_to_regex("file[!0-9].conf").match("file/.conf")
+    assert not _glob_to_regex("a[.-0]b").match("a/b")
+    assert _glob_to_regex("a[.-0]b").match("a.b")
+    assert _glob_to_regex("a[.-0]b").match("a0b")
+    assert _glob_to_regex("a[]x]b").match("a]b")
+    assert _glob_to_regex("a[z-a]b").match("a[z-a]b")
+    assert _glob_to_regex("a[unclosed").match("a[unclosed")
+
+    client, _, _ = fs_client
+    for fp in ("/etc/node1.conf", "/etc/node2.conf", "/etc/nodea.conf"):
+        client.index_remote_entry(
+            "remote-cls",
+            {
+                "file_path": fp,
+                "device_id": "1",
+                "inode": abs(hash(fp)) % 100000 + 1,
+                "size_bytes": 10,
+                "mtime": 1700000000.0,
+                "atime": 1700000000.0,
+                "privacy_level": "standard",
+                "file_hash": f"h_{fp}",
+                "unchanged": False,
+                "text_content": "# cfg\n",
+            },
+        )
+    digits = {h.file_path for h in client.locate(pattern="/etc/node[0-9].conf", host_node="remote-cls")}
+    assert digits == {"/etc/node1.conf", "/etc/node2.conf"}
+    not_digits = {h.file_path for h in client.locate(pattern="/etc/node[!0-9].conf", host_node="remote-cls")}
+    assert not_digits == {"/etc/nodea.conf"}
+
+
+def test_r03_truncated_and_incomplete_fleet_scans_report_error(fs_client, monkeypatch):
+    client, _, _ = fs_client
+    monkeypatch.setattr(
+        "krusch_fs.client.load_fleet_nodes",
+        lambda: {"remote-inc": {"local": False, "role": "Worker", "ssh_targets": ["10.0.0.9"], "default_roots": ["/srv"]}},
+    )
+    monkeypatch.setattr("krusch_fs.client.probe_node_ssh", lambda *a, **kw: "10.0.0.9")
+
+    # 1) Truncated scan (even if errors list is empty)
+    monkeypatch.setattr(
+        "krusch_fs.client.stream_remote_node_entries",
+        lambda **kw: RemoteScanResult([], complete=False, truncated=True, errors=[]),
+    )
+    rep_trunc = client.sync_fleet(nodes=["remote-inc"])
+    assert rep_trunc.nodes[0].status == "error"
+    assert "truncated" in (rep_trunc.nodes[0].error or "").lower()
+
+    # 2) Missing completion metadata (plain list)
+    monkeypatch.setattr(
+        "krusch_fs.client.stream_remote_node_entries",
+        lambda **kw: [],
+    )
+    rep_meta = client.sync_fleet(nodes=["remote-inc"])
+    assert rep_meta.nodes[0].status == "error"
+    assert "incomplete" in (rep_meta.nodes[0].error or "").lower()
+
+    # 3) Explicit scan errors
+    monkeypatch.setattr(
+        "krusch_fs.client.stream_remote_node_entries",
+        lambda **kw: RemoteScanResult([], complete=False, truncated=False, errors=["ssh read timeout"]),
+    )
+    rep_err = client.sync_fleet(nodes=["remote-inc"])
+    assert rep_err.nodes[0].status == "error"
+    assert "ssh read timeout" in (rep_err.nodes[0].error or "")
