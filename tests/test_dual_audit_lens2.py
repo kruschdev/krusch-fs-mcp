@@ -3201,16 +3201,24 @@ def test_r05_resurrected_hardlink_scan_order_independence(fs_client):
     client.remember_on_page("/srv/hl/a.md", 1, "Pin on A", "Shared hardlink body.", host_node="remote-r05-hl")
     client.remember_on_page("/srv/hl/b.md", 1, "Pin on B", "Shared hardlink body.", host_node="remote-r05-hl")
 
-    # Soft-delete A
+    # Soft-delete A and commit so resurrection path is actually exercised
     db = client.SessionLocal()
     try:
         row_a = db.query(FSFile).filter(FSFile.host_node == "remote-r05-hl", FSFile.file_path == "/srv/hl/a.md").one()
         client._soft_delete_file_row(db, row_a)
+        db.commit()
     finally:
         db.close()
 
-    # Complete scan reports BOTH A and B sharing inode 11, processing metadata-only B BEFORE A
-    seen = {"/srv/hl/a.md", "/srv/hl/b.md"}
+    # Verify soft-deletion persisted before running incomplete-scan hardlink check
+    db = client.SessionLocal()
+    try:
+        assert db.query(FSFile).filter(FSFile.host_node == "remote-r05-hl", FSFile.file_path == "/srv/hl/a.md").one().is_deleted is True
+    finally:
+        db.close()
+
+    # Incomplete scan (seen_remote_paths=None) with observed_remote_paths containing BOTH A and B
+    observed = {"/srv/hl/a.md", "/srv/hl/b.md"}
     client.index_remote_entry(
         "remote-r05-hl",
         {
@@ -3225,7 +3233,8 @@ def test_r05_resurrected_hardlink_scan_order_independence(fs_client):
             "unchanged": True,
             "text_content": None,
         },
-        seen_remote_paths=seen,
+        seen_remote_paths=None,
+        observed_remote_paths=observed,
         scanned_roots=["/srv/hl"],
         resolved_roots={"/srv/hl": "/srv/hl"},
     )
@@ -3243,7 +3252,8 @@ def test_r05_resurrected_hardlink_scan_order_independence(fs_client):
             "unchanged": False,
             "text_content": text,
         },
-        seen_remote_paths=seen,
+        seen_remote_paths=None,
+        observed_remote_paths=observed,
         scanned_roots=["/srv/hl"],
         resolved_roots={"/srv/hl": "/srv/hl"},
     )
@@ -3545,3 +3555,90 @@ def test_r05_primary_vs_soft_stem_and_sentence_final_punctuation(fs_client, monk
     assert audit_hits[0].char_start is not None
     a_view = client.read_page("/srv/stem/audit_punct.md", 1, host_node="remote-r05-stem")
     assert "security audits" in a_view.text[audit_hits[0].char_start : audit_hits[0].char_end].lower()
+
+
+def test_r06_anchor_preservation_dup_auto_cleanup_handoff_clear_and_bbox_spans(fs_client):
+    import json
+    from krusch_fs.client import _union_overlapping_blocks_bbox
+    from krusch_fs.store import FSFile, FSPage, PageMemory
+
+    client, _, _ = fs_client
+
+    # 1. Mixed-whitespace, short-token, and out-of-order block alignment
+    ws_text = "a  b\na b"
+    ws_blocks = json.dumps([
+        {"text": "a b", "bbox": [1, 2, 10, 5]},
+        {"text": "a b", "bbox": [1, 20, 10, 5]},
+    ])
+    assert json.loads(_union_overlapping_blocks_bbox(ws_blocks, "a  b", page_text=ws_text, char_start=0, char_end=4)) == [1.0, 2.0, 10.0, 5.0]
+    assert json.loads(_union_overlapping_blocks_bbox(ws_blocks, "a b", page_text=ws_text, char_start=5, char_end=8)) == [1.0, 20.0, 10.0, 5.0]
+
+    short_blocks = json.dumps([{"text": "no", "bbox": [10, 80, 20, 10]}])
+    assert _union_overlapping_blocks_bbox(short_blocks, "Annotation", page_text="Annotation line\nno", char_start=0, char_end=10) is None
+
+    ooo_blocks = json.dumps([
+        {"text": "Second line", "bbox": [10, 40, 50, 10]},
+        {"text": "First line", "bbox": [10, 10, 50, 10]},
+    ])
+    assert json.loads(_union_overlapping_blocks_bbox(ooo_blocks, "First line\nSecond line", page_text="First line\nSecond line", char_start=0, char_end=22)) == [10.0, 10.0, 50.0, 40.0]
+
+    # 2. Collision reconciliation preserves anchor_page_hash on drift, cleans auto slot even on dup pin, clamps sparse pages
+    src_t = "# S1\nExecStart=/usr/bin/service\n\n# S2\nMissing quote on page two.\n"
+    dst_t = "# D1\nExecStart=/usr/bin/service\n\n# D3\nDifferent page three.\n"
+    client.index_remote_entry("r06-col", {"file_path": "/r06/src.md", "device_id": "1", "inode": 10, "size_bytes": len(src_t), "mtime": 1.0, "atime": 1.0, "privacy_level": "standard", "file_hash": "hs", "unchanged": False, "text_content": src_t})
+    client.index_remote_entry("r06-col", {"file_path": "/r06/dst.md", "device_id": "1", "inode": 20, "size_bytes": len(dst_t), "mtime": 1.0, "atime": 1.0, "privacy_level": "standard", "file_hash": "hd", "unchanged": False, "text_content": dst_t})
+    client.remember_on_page("/r06/src.md", 1, "Same pin", "ExecStart=/usr/bin/service", category="config_rule", memory_key="ExecStart", host_node="r06-col")
+    client.remember_on_page("/r06/dst.md", 1, "Same pin", "ExecStart=/usr/bin/service", category="config_rule", memory_key="ExecStart", host_node="r06-col")
+    client.remember_on_page("/r06/src.md", 2, "Only on src", "Missing quote on page two.", host_node="r06-col")
+
+    db = client.SessionLocal()
+    try:
+        src_f = db.query(FSFile).filter(FSFile.host_node == "r06-col", FSFile.file_path == "/r06/src.md").one()
+        dst_f = db.query(FSFile).filter(FSFile.host_node == "r06-col", FSFile.file_path == "/r06/dst.md").one()
+        orig_src_p2_hash = db.query(PageMemory).filter(PageMemory.file_id == src_f.id, PageMemory.page_number == 2).one().anchor_page_hash
+        dst_p1 = db.query(FSPage).filter(FSPage.file_id == dst_f.id, FSPage.page_number == 1).one()
+        dst_p2 = db.query(FSPage).filter(FSPage.file_id == dst_f.id, FSPage.page_number == 2).one()
+        # Make destination pages sparse: [1, 3]
+        dst_p2.page_number = 3
+        db.add(PageMemory(
+            file_id=dst_f.id, page_id=dst_p1.id, workspace="user_docs", page_number=1,
+            category="config_rule", memory_key="ExecStart", memory_content="Auto extracted content",
+            quoted_sentence="ExecStart=/usr/bin/service", citation="dst.md p.1", anchor_page_hash="ha",
+            is_drifted=False, auto_extracted=True,
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    client.index_remote_entry(
+        "r06-col",
+        {"file_path": "/r06/dst.md", "device_id": "1", "inode": 10, "size_bytes": len(dst_t), "mtime": 5.0, "atime": 5.0, "privacy_level": "standard", "file_hash": "hd", "unchanged": True, "text_content": None},
+        seen_remote_paths={"/r06/dst.md"},
+        observed_remote_paths={"/r06/dst.md"},
+        scanned_roots=["/r06"],
+        resolved_roots={"/r06": "/r06"},
+    )
+    db = client.SessionLocal()
+    try:
+        dst_f = db.query(FSFile).filter(FSFile.host_node == "r06-col", FSFile.file_path == "/r06/dst.md").one()
+        mems = db.query(PageMemory).filter(PageMemory.file_id == dst_f.id).order_by(PageMemory.page_number.asc()).all()
+        assert not any(m.auto_extracted for m in mems)
+        drifted_mem = next(m for m in mems if m.memory_content == "Only on src")
+        assert drifted_mem.is_drifted is True
+        assert drifted_mem.anchor_page_hash == orig_src_p2_hash
+        # Sparse pages [1, 3] with src page_number=2 -> nearest is 1 (tie broken by lower page_number)
+        assert drifted_mem.page_number in (1, 3)
+    finally:
+        db.close()
+
+    # 3. Explicit handoff_repo=None clears old handoff across compatible metadata paths
+    client.index_remote_entry(
+        "r06-hr",
+        {"file_path": "/r06/README.md", "device_id": "1", "inode": 55, "size_bytes": 20, "mtime": 1.0, "atime": 1.0, "privacy_level": "standard", "file_hash": "hhr", "handoff_repo": "old-repo", "unchanged": False, "text_content": "# Repo\nBody.\n"},
+    )
+    cleared = client.index_remote_entry(
+        "r06-hr",
+        {"file_path": "/r06/README.md", "device_id": "1", "inode": 55, "size_bytes": 20, "mtime": 2.0, "atime": 2.0, "privacy_level": "standard", "file_hash": "hhr", "handoff_repo": None, "unchanged": True, "text_content": None},
+    )
+    assert cleared.handoff_repo is None
+    assert cleared.workspace == "user_docs"

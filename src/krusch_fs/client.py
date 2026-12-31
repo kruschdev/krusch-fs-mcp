@@ -304,6 +304,19 @@ def _union_overlapping_blocks_bbox(
         assert page_text is not None and char_start is not None and char_end is not None
         cursor = 0
         interval_matched: List[Tuple[float, float, float, float]] = []
+        def _find_block_span(b_text: str, start_at: int) -> Tuple[int, int]:
+            """Find earliest whitespace-equivalent span of b_text starting at start_at."""
+            words = b_text.split()
+            if not words:
+                return (-1, -1)
+            norm_pat = r"\s+".join(map(re.escape, words))
+            if len(words) == 1 and len(words[0]) <= 3 and re.fullmatch(r"\w+", words[0]):
+                norm_pat = rf"(?<!\w){norm_pat}(?!\w)"
+            m = re.search(norm_pat, page_text[start_at:])
+            if m is not None:
+                return (start_at + m.start(), start_at + m.end())
+            return (-1, -1)
+
         for b in blocks:
             if not isinstance(b, dict):
                 continue
@@ -311,18 +324,18 @@ def _union_overlapping_blocks_bbox(
             b_text = raw_b_text.strip()
             if not b_text:
                 continue
-            pos = page_text.find(b_text, cursor)
-            end_pos = pos + len(b_text) if pos >= 0 else -1
+            pos, end_pos = _find_block_span(b_text, cursor)
             if pos < 0:
-                norm_pat = r"\s+".join(map(re.escape, b_text.split()))
-                if norm_pat:
-                    m = re.search(norm_pat, page_text[cursor:])
-                    if m is not None:
-                        pos = cursor + m.start()
-                        end_pos = cursor + m.end()
-            if pos < 0:
-                continue
-            cursor = end_pos
+                # Out-of-order block fallback: accept only if unique across page_text
+                alt_pos, alt_end = _find_block_span(b_text, 0)
+                if alt_pos >= 0:
+                    second_pos, _ = _find_block_span(b_text, alt_end)
+                    if second_pos < 0:
+                        pos, end_pos = alt_pos, alt_end
+                if pos < 0:
+                    continue
+            else:
+                cursor = end_pos
             if pos < char_end and end_pos > char_start:
                 parsed = _parse_xywh(b.get("bbox"))
                 if parsed is not None:
@@ -1614,6 +1627,7 @@ class KruschFSClient:
         seen_remote_paths: Optional[set] = None,
         scanned_roots: Optional[List[str]] = None,
         resolved_roots: Optional[Dict[str, str]] = None,
+        observed_remote_paths: Optional[set] = None,
     ) -> Optional[FSFile]:
         """Index a file entry streamed over SSH from a remote fleet node (`compute-node-01`, `storage-node-01`, etc.)."""
         abs_path = entry["file_path"]
@@ -1672,10 +1686,11 @@ class KruschFSClient:
                     exclude_id=existing_by_path.id if existing_by_path is not None else None,
                     file_hash=file_hash,
                 )
+                live_paths = observed_remote_paths if observed_remote_paths is not None else seen_remote_paths
                 source_confirmed_live = bool(
                     moved_candidate is not None
-                    and seen_remote_paths is not None
-                    and moved_candidate.file_path in seen_remote_paths
+                    and live_paths is not None
+                    and moved_candidate.file_path in live_paths
                 )
                 old_path_confirmed_gone = False
                 if moved_candidate is not None and not source_confirmed_live:
@@ -1812,18 +1827,39 @@ class KruschFSClient:
                                                 key=lambda p: (abs(p.page_number - src_mem.page_number), p.page_number),
                                             )
                                             match_pos = (matched_page.page_text or "").find(src_mem.quoted_sentence)
-                                # 3) Resolve target page (clamped on drift)
+                                # 3) Resolve target page (clamped on drift, sparse-page safe)
                                 if matched_page is not None:
                                     target_page = matched_page
                                     target_page_num = matched_page.page_number
                                 else:
-                                    clamped_num = (
-                                        min(max(1, int(src_mem.page_number or 1)), len(dest_pages))
-                                        if dest_pages
-                                        else 1
+                                    src_pnum = max(1, int(src_mem.page_number or 1))
+                                    if dest_pages:
+                                        target_page = dest_by_num.get(src_pnum) or min(
+                                            dest_pages,
+                                            key=lambda p: (abs(p.page_number - src_pnum), p.page_number),
+                                        )
+                                        target_page_num = target_page.page_number
+                                    else:
+                                        target_page = None
+                                        target_page_num = src_pnum
+                                # Pinned-over-automatic precedence on resolved destination page
+                                auto_dups = (
+                                    db.query(PageMemory)
+                                    .filter(
+                                        PageMemory.file_id == existing_by_path.id,
+                                        PageMemory.page_number == target_page_num,
+                                        PageMemory.auto_extracted == True,  # noqa: E712
+                                        PageMemory.category == src_mem.category,
+                                        PageMemory.memory_key == src_mem.memory_key,
                                     )
-                                    target_page = dest_by_num.get(clamped_num) or first_page
-                                    target_page_num = target_page.page_number if target_page is not None else clamped_num
+                                    .all()
+                                )
+                                for auto_dup in auto_dups:
+                                    if (
+                                        auto_dup.memory_content == src_mem.memory_content
+                                        or auto_dup.quoted_sentence == src_mem.quoted_sentence
+                                    ):
+                                        db.delete(auto_dup)
                                 dup_sig = (
                                     target_page_num,
                                     src_mem.category,
@@ -1857,31 +1893,12 @@ class KruschFSClient:
                                         src_mem.printed_page = target_page.printed_page
                                         src_mem.citation = target_page.citation
                                         src_mem.locator = target_page.locator
-                                        src_mem.anchor_page_hash = target_page.page_hash
                                     src_mem.bbox = None
                                     src_mem.char_start = None
                                     src_mem.char_end = None
                                     src_mem.is_drifted = True
                                     if not was_drifted and _report is not None:
                                         _report.memories_flagged_drifted += 1
-                                # Pinned-over-automatic precedence on destination page
-                                auto_dups = (
-                                    db.query(PageMemory)
-                                    .filter(
-                                        PageMemory.file_id == existing_by_path.id,
-                                        PageMemory.page_number == target_page_num,
-                                        PageMemory.auto_extracted == True,  # noqa: E712
-                                        PageMemory.category == src_mem.category,
-                                        PageMemory.memory_key == src_mem.memory_key,
-                                    )
-                                    .all()
-                                )
-                                for auto_dup in auto_dups:
-                                    if (
-                                        auto_dup.memory_content == src_mem.memory_content
-                                        or auto_dup.quoted_sentence == src_mem.quoted_sentence
-                                    ):
-                                        db.delete(auto_dup)
                                 existing_dest_keys.add(dup_sig)
                             db.flush()
                             self._soft_delete_file_row(db, moved_candidate, _report=None, tombstone=True)
@@ -1962,7 +1979,7 @@ class KruschFSClient:
                 existing_by_path.size_bytes = size_bytes
                 existing_by_path.device_id = device_id
                 existing_by_path.inode = db_inode
-                if handoff_repo and not existing_by_path.handoff_repo:
+                if "handoff_repo" in entry:
                     existing_by_path.handoff_repo = handoff_repo
                 if ws_changed:
                     self._update_citations_on_rename(
@@ -1993,7 +2010,7 @@ class KruschFSClient:
                 existing_by_path.size_bytes = size_bytes
                 existing_by_path.device_id = device_id
                 existing_by_path.inode = db_inode
-                if handoff_repo and not existing_by_path.handoff_repo:
+                if "handoff_repo" in entry:
                     existing_by_path.handoff_repo = handoff_repo
                 db.commit()
                 db.refresh(existing_by_path)
@@ -2024,7 +2041,7 @@ class KruschFSClient:
                     existing_by_path.mtime = mtime
                     existing_by_path.atime = atime
                     existing_by_path.size_bytes = size_bytes
-                    if handoff_repo is not None:
+                    if "handoff_repo" in entry:
                         existing_by_path.handoff_repo = handoff_repo
                     existing_by_path.updated_at = datetime.now(timezone.utc)
                     if ws_changed:
@@ -2350,6 +2367,7 @@ class KruschFSClient:
                 seen_remote_paths=(seen_remote_paths if scan_complete else None),
                 scanned_roots=target_roots,
                 resolved_roots=resolved_roots,
+                observed_remote_paths=seen_remote_paths,
             )
 
         if scan_complete:
